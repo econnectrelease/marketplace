@@ -1,15 +1,17 @@
 # Copyright (c) 2026 Đinh Trung Kiên. All rights reserved.
 """
-# [INPUT]: depends on ftplib, ssl, socket, io, os, zipfile, json, base64, re, math, threading, time, typing, logging
-# [OUTPUT]: exports ImplicitFTP_TLS, stream_3mf_to_printer, list_sd_files, extract_3mf_preview, clear_3mf_preview_cache, _3MF_PREVIEW_CACHE, simplify_points, chain_segments
-# [POS]: FTPS client module with Zero-Disk Cache, TLS Session Reuse, non-blocking background preview extraction, multi-object outer wall G-code parsing with segment chaining, and in-memory 3MF parsing for Bambu Lab SD card transfer
+# [INPUT]: depends on collections.OrderedDict, ftplib, ssl, socket, io, os, gc, zipfile, json, base64, re, math, threading, time, typing, logging
+# [OUTPUT]: exports ImplicitFTP_TLS, stream_3mf_to_printer, list_sd_files, extract_3mf_preview, clear_3mf_preview_cache, get_3mf_preview_cache_stats, has_cached_3mf_preview, _3MF_PREVIEW_CACHE, simplify_points, chain_segments, MAX_CHAIN_SEGMENTS, MAX_MODEL_PREVIEW_POINTS
+# [POS]: FTPS client module with bounded LRU Zero-Disk Cache, TLS Session Reuse, non-blocking background preview extraction, CPU/RAM-bounded G-code parsing, and in-memory 3MF parsing for Bambu Lab SD card transfer
 # [PROTOCOL]: Update this header on change, then check GEMINI.md
 """
 
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import ftplib  # nosec B402
+import gc
 import io
 import json
 import logging
@@ -25,20 +27,224 @@ import zipfile
 
 logger = logging.getLogger("econnect.bambulab.ftps")
 
-# In-memory RAM cache for extracted 3MF previews (Zero-Disk Cache architecture)
-_3MF_PREVIEW_CACHE: dict[str, dict[str, Any]] = {}
+DEFAULT_3MF_CACHE_MAX_ITEMS = 2
+DEFAULT_3MF_CACHE_MAX_BYTES = 8 * 1024 * 1024
+DEFAULT_3MF_MAX_DOWNLOAD_BYTES = 32 * 1024 * 1024
+MAX_CHAIN_SEGMENTS = 350
+MAX_MODEL_PREVIEW_POINTS = 45000
+
+# Bounded LRU in-memory RAM cache for extracted 3MF previews (Zero-Disk Cache architecture)
+_3MF_PREVIEW_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_3MF_CACHE_BYTES: dict[str, int] = {}
 _3MF_PREVIEW_LOCK = threading.Lock()
 _PENDING_DOWNLOADS: set[str] = set()
 _FAILED_ATTEMPTS: dict[str, float] = {}
 _RETRY_INTERVAL = 15.0
 
 
-def clear_3mf_preview_cache() -> None:
-    """Clear in-memory 3MF preview cache (useful for testing or cache invalidation)."""
+class _DownloadSizeLimitExceeded(RuntimeError):
+    """Raised internally when an FTPS .3mf download exceeds BAMBU_3MF_MAX_DOWNLOAD_BYTES."""
+
+
+def _get_env_int(name: str, default: int, minimum: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(minimum, int(raw.strip()))
+    except (ValueError, TypeError):
+        return default
+
+
+def _get_cache_max_items() -> int:
+    return _get_env_int("BAMBU_3MF_CACHE_MAX_ITEMS", DEFAULT_3MF_CACHE_MAX_ITEMS, minimum=0)
+
+
+def _get_cache_max_bytes() -> int:
+    return _get_env_int("BAMBU_3MF_CACHE_MAX_BYTES", DEFAULT_3MF_CACHE_MAX_BYTES, minimum=0)
+
+
+def _get_max_download_bytes() -> int:
+    return _get_env_int("BAMBU_3MF_MAX_DOWNLOAD_BYTES", DEFAULT_3MF_MAX_DOWNLOAD_BYTES, minimum=0)
+
+
+def _estimate_preview_bytes(data: dict[str, Any]) -> int:
+    """Estimate memory footprint (bytes) of a cached 3MF preview payload."""
+    size = 1024
+    for key in ("thumbnail", "top_view", "pick_view", "filename"):
+        val = data.get(key)
+        if isinstance(val, str):
+            size += len(val)
+    colors = data.get("filament_colors")
+    if isinstance(colors, list):
+        size += len(colors) * 64
+    layers = data.get("layers")
+    if isinstance(layers, list):
+        size += len(layers) * 256
+        for layer in layers:
+            if not isinstance(layer, dict):
+                continue
+            paths = layer.get("paths")
+            if isinstance(paths, list):
+                for path in paths:
+                    if isinstance(path, list):
+                        size += len(path) * 64 + 64
+            else:
+                pts = layer.get("pts")
+                if isinstance(pts, list):
+                    size += len(pts) * 64 + 64
+    return size
+
+
+def _sync_cache_bytes_locked() -> int:
+    """Ensure _3MF_CACHE_BYTES matches _3MF_PREVIEW_CACHE keys and return total bytes."""
+    stale_keys = [k for k in _3MF_CACHE_BYTES if k not in _3MF_PREVIEW_CACHE]
+    for k in stale_keys:
+        _3MF_CACHE_BYTES.pop(k, None)
+    total = 0
+    for k, v in _3MF_PREVIEW_CACHE.items():
+        if k not in _3MF_CACHE_BYTES:
+            _3MF_CACHE_BYTES[k] = _estimate_preview_bytes(v)
+        total += _3MF_CACHE_BYTES[k]
+    return total
+
+
+def _evict_cache_locked(max_items: int | None = None, max_bytes: int | None = None) -> int:
+    """Evict least-recently-used entries until count and byte budgets are satisfied."""
+    item_limit = _get_cache_max_items() if max_items is None else max(0, max_items)
+    byte_limit = _get_cache_max_bytes() if max_bytes is None else max(0, max_bytes)
+    total_bytes = _sync_cache_bytes_locked()
+    evicted = 0
+
+    while _3MF_PREVIEW_CACHE and (len(_3MF_PREVIEW_CACHE) > item_limit or total_bytes > byte_limit):
+        oldest_key, _ = _3MF_PREVIEW_CACHE.popitem(last=False)
+        total_bytes -= _3MF_CACHE_BYTES.pop(oldest_key, 0)
+        evicted += 1
+    return evicted
+
+
+def _cache_lookup_locked(
+    ip: str,
+    base_name: str,
+    safe_name: str,
+    cleaned_input: str,
+) -> dict[str, Any] | None:
+    """Look up a preview in _3MF_PREVIEW_CACHE and promote to MRU on hit."""
+    for candidate_key in (f"{ip}:{base_name}", f"{ip}:{safe_name}", f"{ip}:{cleaned_input}"):
+        if candidate_key in _3MF_PREVIEW_CACHE:
+            _3MF_PREVIEW_CACHE.move_to_end(candidate_key)
+            return _3MF_PREVIEW_CACHE[candidate_key]
+    return None
+
+
+def _cache_store_locked(ip: str, base_name: str, data: dict[str, Any]) -> int:
+    """Store preview under canonical key f'{ip}:{base_name}' and enforce LRU/byte bounds."""
+    canonical_key = f"{ip}:{base_name}"
+    est_bytes = _estimate_preview_bytes(data)
+    _3MF_PREVIEW_CACHE[canonical_key] = data
+    _3MF_CACHE_BYTES[canonical_key] = est_bytes
+    _3MF_PREVIEW_CACHE.move_to_end(canonical_key)
+    return _evict_cache_locked()
+
+
+def has_cached_3mf_preview(ip: str, filename_or_subtask: str) -> bool:
+    """Return True if a preview for the given IP and filename/subtask is currently cached in RAM."""
+    cleaned_input = str(filename_or_subtask or "").strip()
+    clean_ip = str(ip or "").strip()
+    if not cleaned_input or not clean_ip:
+        return False
+    try:
+        base_name, safe_name, _ = _clean_subtask_and_candidates(cleaned_input)
+    except Exception:
+        return False
     with _3MF_PREVIEW_LOCK:
-        _3MF_PREVIEW_CACHE.clear()
-        _PENDING_DOWNLOADS.clear()
-        _FAILED_ATTEMPTS.clear()
+        return any(
+            k in _3MF_PREVIEW_CACHE
+            for k in (f"{clean_ip}:{base_name}", f"{clean_ip}:{safe_name}", f"{clean_ip}:{cleaned_input}")
+        )
+
+
+def get_3mf_preview_cache_stats() -> dict[str, Any]:
+    """Return current 3MF RAM cache statistics and configured limits."""
+    with _3MF_PREVIEW_LOCK:
+        total_bytes = _sync_cache_bytes_locked()
+        return {
+            "entries": len(_3MF_PREVIEW_CACHE),
+            "estimated_bytes": total_bytes,
+            "max_items": _get_cache_max_items(),
+            "max_bytes": _get_cache_max_bytes(),
+            "pending_downloads": len(_PENDING_DOWNLOADS),
+            "failed_attempts": len(_FAILED_ATTEMPTS),
+            "cached_keys": list(_3MF_PREVIEW_CACHE.keys()),
+        }
+
+
+def clear_3mf_preview_cache(
+    ip: str | None = None,
+    filename_or_subtask: str | None = None,
+    clear_failed: bool = True,
+) -> dict[str, Any]:
+    """Clear in-memory 3MF preview cache globally or targeted by IP/filename."""
+    clean_ip = str(ip or "").strip() if ip is not None else ""
+    clean_file = str(filename_or_subtask or "").strip() if filename_or_subtask is not None else ""
+
+    target_names: set[str] = set()
+    if clean_file:
+        target_names.add(clean_file)
+        try:
+            base_name, safe_name, _ = _clean_subtask_and_candidates(clean_file)
+            target_names.update({base_name, safe_name})
+        except Exception:
+            pass
+
+    def _matches(key: str) -> bool:
+        if not clean_ip and not target_names:
+            return True
+        if ":" not in key:
+            return False
+        key_ip, key_name = key.split(":", 1)
+        if clean_ip and key_ip != clean_ip:
+            return False
+        if target_names and key_name not in target_names:
+            return False
+        return True
+
+    with _3MF_PREVIEW_LOCK:
+        before_bytes = _sync_cache_bytes_locked()
+        if not clean_ip and not target_names:
+            cleared_entries = len(_3MF_PREVIEW_CACHE)
+            freed_bytes = before_bytes
+            _3MF_PREVIEW_CACHE.clear()
+            _3MF_CACHE_BYTES.clear()
+            _PENDING_DOWNLOADS.clear()
+            if clear_failed:
+                _FAILED_ATTEMPTS.clear()
+            remaining_entries = 0
+            remaining_bytes = 0
+        else:
+            keys_to_remove = [k for k in list(_3MF_PREVIEW_CACHE.keys()) if _matches(k)]
+            cleared_entries = len(keys_to_remove)
+            freed_bytes = 0
+            for k in keys_to_remove:
+                _3MF_PREVIEW_CACHE.pop(k, None)
+                freed_bytes += _3MF_CACHE_BYTES.pop(k, 0)
+
+            for k in [p for p in list(_PENDING_DOWNLOADS) if _matches(p)]:
+                _PENDING_DOWNLOADS.discard(k)
+            if clear_failed:
+                for k in [f for f in list(_FAILED_ATTEMPTS.keys()) if _matches(f)]:
+                    _FAILED_ATTEMPTS.pop(k, None)
+
+            remaining_bytes = _sync_cache_bytes_locked()
+            remaining_entries = len(_3MF_PREVIEW_CACHE)
+
+    gc.collect()
+    return {
+        "cleared_entries": cleared_entries,
+        "remaining_entries": remaining_entries,
+        "freed_estimated_bytes": freed_bytes,
+        "remaining_estimated_bytes": remaining_bytes,
+    }
 
 
 class ImplicitFTP_TLS(ftplib.FTP_TLS):
@@ -324,48 +530,68 @@ def simplify_points(pts: list[list[float]], min_dist: float = 0.5) -> list[list[
     return [[round(p[0], 2), round(p[1], 2)] for p in simplified]
 
 
-def chain_segments(segments: list[list[list[float]]], max_gap: float = 3.5) -> list[list[list[float]]]:
+def _segment_span_score(seg: list[list[float]]) -> float:
+    xs = [p[0] for p in seg]
+    ys = [p[1] for p in seg]
+    return (max(xs) - min(xs)) + (max(ys) - min(ys)) + len(seg) * 0.1
+
+
+def chain_segments(
+    segments: list[list[list[float]]],
+    max_gap: float = 3.5,
+    max_segments: int = MAX_CHAIN_SEGMENTS,
+) -> list[list[list[float]]]:
     """Chain contiguous or fragmented outer wall segments into closed loops or extended paths."""
     if not segments:
         return []
     pool = [list(s) for s in segments if len(s) >= 2]
     if not pool:
         return []
+    if max_segments > 0 and len(pool) > max_segments:
+        pool = sorted(pool, key=_segment_span_score, reverse=True)[:max_segments]
 
-    def _pt_dist(p1: list[float], p2: list[float]) -> float:
-        return math.hypot(p1[0] - p2[0], p1[1] - p2[1])
-
+    max_gap_sq = max_gap * max_gap
     chains: list[list[list[float]]] = []
     while pool:
         chain = pool.pop(0)
         extended = True
         while extended:
             extended = False
-            last_p = chain[-1]
-            first_p = chain[0]
+            lx, ly = chain[-1][0], chain[-1][1]
+            fx, fy = chain[0][0], chain[0][1]
             best_idx = None
-            best_d = max_gap
+            best_d_sq = max_gap_sq
             mode = None
 
             for j, seg in enumerate(pool):
-                d = _pt_dist(last_p, seg[0])
-                if d < best_d:
-                    best_d = d
+                s0x, s0y = seg[0][0], seg[0][1]
+                s1x, s1y = seg[-1][0], seg[-1][1]
+
+                dx, dy = lx - s0x, ly - s0y
+                d_sq = dx * dx + dy * dy
+                if d_sq < best_d_sq:
+                    best_d_sq = d_sq
                     best_idx = j
                     mode = "append"
-                d = _pt_dist(last_p, seg[-1])
-                if d < best_d:
-                    best_d = d
+
+                dx, dy = lx - s1x, ly - s1y
+                d_sq = dx * dx + dy * dy
+                if d_sq < best_d_sq:
+                    best_d_sq = d_sq
                     best_idx = j
                     mode = "append_rev"
-                d = _pt_dist(seg[-1], first_p)
-                if d < best_d:
-                    best_d = d
+
+                dx, dy = s1x - fx, s1y - fy
+                d_sq = dx * dx + dy * dy
+                if d_sq < best_d_sq:
+                    best_d_sq = d_sq
                     best_idx = j
                     mode = "prepend"
-                d = _pt_dist(seg[0], first_p)
-                if d < best_d:
-                    best_d = d
+
+                dx, dy = s0x - fx, s0y - fy
+                d_sq = dx * dx + dy * dy
+                if d_sq < best_d_sq:
+                    best_d_sq = d_sq
                     best_idx = j
                     mode = "prepend_rev"
 
@@ -381,11 +607,117 @@ def chain_segments(segments: list[list[list[float]]], max_gap: float = 3.5) -> l
                     chain = list(reversed(seg)) + chain
                 extended = True
 
-        if len(chain) >= 3 and 0.05 < _pt_dist(chain[0], chain[-1]) < max_gap:
-            chain.append(list(chain[0]))
+        if len(chain) >= 3:
+            end_dist = math.hypot(chain[0][0] - chain[-1][0], chain[0][1] - chain[-1][1])
+            if 0.05 < end_dist < max_gap:
+                chain.append(list(chain[0]))
         chains.append(chain)
 
     return chains
+
+
+def _count_layers_points(layers: list[dict[str, Any]]) -> int:
+    total = 0
+    for layer in layers:
+        paths = layer.get("paths")
+        if isinstance(paths, list):
+            for path in paths:
+                total += len(path)
+        else:
+            total += len(layer.get("pts", []))
+    return total
+
+
+def _cap_model_points(
+    layers: list[dict[str, Any]],
+    max_points: int = MAX_MODEL_PREVIEW_POINTS,
+) -> list[dict[str, Any]]:
+    """Downsample layers/paths evenly so total geometry points never exceed max_points."""
+    if max_points <= 0 or not layers:
+        return layers
+    total = _count_layers_points(layers)
+    if total <= max_points:
+        return layers
+
+    # Pass 1: limit secondary paths per layer while preserving primary outer contours
+    for path_cap in (16, 4, 1):
+        if total <= max_points:
+            break
+        for layer in layers:
+            paths = layer.get("paths")
+            if isinstance(paths, list) and len(paths) > path_cap:
+                layer["paths"] = paths[:path_cap]
+                layer["pts"] = layer["paths"][0]
+        total = _count_layers_points(layers)
+
+    if total <= max_points:
+        return layers
+
+    # Pass 2: uniformly decimate layers while preserving first and last layers
+    if len(layers) > 2:
+        ratio = max_points / float(total)
+        target_count = max(2, min(len(layers), int(len(layers) * ratio)))
+        step = (len(layers) - 1) / float(target_count - 1)
+        picked_indices: list[int] = []
+        last_idx = -1
+        for i in range(target_count):
+            idx = min(len(layers) - 1, int(round(i * step)))
+            if idx != last_idx:
+                picked_indices.append(idx)
+                last_idx = idx
+        if picked_indices[-1] != len(layers) - 1:
+            picked_indices[-1] = len(layers) - 1
+        layers = [layers[i] for i in picked_indices]
+        total = _count_layers_points(layers)
+
+    if total <= max_points:
+        return layers
+
+    # Pass 3: coarsen point simplification on remaining layers
+    for min_d in (1.5, 3.0, 6.0):
+        if total <= max_points:
+            break
+        for layer in layers:
+            new_paths = []
+            for p in layer.get("paths", []):
+                sp = simplify_points(p, min_dist=min_d)
+                if len(sp) >= 2:
+                    new_paths.append(sp)
+            if not new_paths and layer.get("pts"):
+                new_paths = [layer["pts"][:2]]
+            layer["paths"] = new_paths
+            layer["pts"] = new_paths[0] if new_paths else []
+        total = _count_layers_points(layers)
+
+    if total <= max_points:
+        return layers
+
+    # Final hard cap on extreme single-layer density
+    budget = max_points
+    capped_layers: list[dict[str, Any]] = []
+    for layer in layers:
+        if budget < 2:
+            break
+        kept_paths: list[list[list[float]]] = []
+        for path in layer.get("paths", []):
+            if budget < 2:
+                break
+            if len(path) <= budget:
+                kept_paths.append(path)
+                budget -= len(path)
+            else:
+                stride = max(1, len(path) // budget)
+                sampled = path[::stride]
+                if len(sampled) > budget:
+                    sampled = sampled[:budget]
+                if len(sampled) >= 2:
+                    kept_paths.append(sampled)
+                    budget -= len(sampled)
+        if kept_paths:
+            layer["paths"] = kept_paths
+            layer["pts"] = kept_paths[0]
+            capped_layers.append(layer)
+    return capped_layers
 
 
 def _parse_gcode_layers(
@@ -504,7 +836,7 @@ def _parse_gcode_layers(
         all_loops = []
         layer_z_samples = []
 
-    for line in gcode_text.splitlines():
+    for line in io.StringIO(gcode_text):
         trimmed = line.strip()
         if not trimmed:
             continue
@@ -668,6 +1000,8 @@ def _parse_gcode_layers(
     if started:
         finish_layer()
 
+    layers = _cap_model_points(layers, MAX_MODEL_PREVIEW_POINTS)
+
     if not total_layers:
         total_layers = len(layers)
     if not max_z and layers:
@@ -690,141 +1024,176 @@ def _fetch_and_parse_3mf(
     All transfers and extractions operate strictly within memory buffers (io.BytesIO).
     """
     ftps_port = port if port is not None else int(os.getenv("BAMBU_FTPS_PORT", "990"))
+    max_download_bytes = _get_max_download_bytes()
     ftps = ImplicitFTP_TLS(timeout=timeout)
     buf = io.BytesIO()
     download_success = False
 
     try:
-        ftps.connect(host=ip, port=ftps_port)
-        ftps.login(user="bblp", passwd=access_code)
-        ftps.prot_p()
+        try:
+            ftps.connect(host=ip, port=ftps_port)
+            ftps.login(user="bblp", passwd=access_code)
+            ftps.prot_p()
 
-        for candidate in candidate_paths:
-            buf.seek(0)
-            buf.truncate(0)
+            for candidate in candidate_paths:
+                buf.seek(0)
+                buf.truncate(0)
+                downloaded = 0
+
+                def _write_chunk(chunk: bytes) -> None:
+                    nonlocal downloaded
+                    downloaded += len(chunk)
+                    if max_download_bytes > 0 and downloaded > max_download_bytes:
+                        raise _DownloadSizeLimitExceeded(
+                            f"3MF archive '{safe_name}' exceeds max download limit ({max_download_bytes} bytes)"
+                        )
+                    buf.write(chunk)
+
+                try:
+                    ftps.retrbinary(f"RETR {candidate}", _write_chunk)
+                    if buf.tell() > 0:
+                        download_success = True
+                        logger.info("Successfully fetched .3mf preview from %s (%d bytes)", candidate, buf.tell())
+                        break
+                except _DownloadSizeLimitExceeded as limit_err:
+                    logger.warning("Aborting oversized .3mf download from %s (%s): %s", ip, candidate, limit_err)
+                    try:
+                        ftps.abort()
+                    except Exception:
+                        try:
+                            ftps.close()
+                        except Exception:
+                            pass
+                    return None
+                except Exception as retr_err:
+                    logger.debug("Candidate %s not found on printer %s: %s", candidate, ip, retr_err)
+                    continue
+        except Exception as exc:
+            logger.warning("FTPS connection error fetching preview from printer %s: %s", ip, exc)
+            return None
+        finally:
             try:
-                ftps.retrbinary(f"RETR {candidate}", buf.write)
-                if buf.tell() > 0:
-                    download_success = True
-                    logger.info("Successfully fetched .3mf preview from %s (%d bytes)", candidate, buf.tell())
-                    break
-            except Exception as retr_err:
-                logger.debug("Candidate %s not found on printer %s: %s", candidate, ip, retr_err)
-                continue
-    except Exception as exc:
-        logger.warning("FTPS connection error fetching preview from printer %s: %s", ip, exc)
-        return None
+                ftps.quit()
+            except Exception:
+                try:
+                    ftps.close()
+                except Exception:
+                    pass
+
+        if not download_success or buf.tell() == 0:
+            logger.info("3MF file for '%s' not found on printer %s", safe_name, ip)
+            return None
+
+        # Parse archive in-memory
+        buf.seek(0)
+        try:
+            with zipfile.ZipFile(buf) as zf:
+                namelist = zf.namelist()
+
+                def _extract_image_b64(path: str) -> str | None:
+                    if path in namelist:
+                        try:
+                            raw = zf.read(path)
+                            if raw:
+                                b64 = base64.b64encode(raw).decode("ascii")
+                                del raw
+                                return f"data:image/png;base64,{b64}"
+                        except Exception as img_err:
+                            logger.debug("Failed reading %s: %s", path, img_err)
+                    return None
+
+                thumbnail = _extract_image_b64("Metadata/plate_1.png")
+                if not thumbnail:
+                    thumbnail = _extract_image_b64("Metadata/plate_1_small.png")
+                top_view = _extract_image_b64("Metadata/top_1.png")
+                pick_view = _extract_image_b64("Metadata/pick_1.png")
+
+                bbox_all: list[float] = []
+                filament_colors: list[str] = []
+                json_layer_height: float | None = None
+
+                if "Metadata/plate_1.json" in namelist:
+                    try:
+                        plate_meta = json.loads(zf.read("Metadata/plate_1.json").decode("utf-8", errors="ignore"))
+                        if isinstance(plate_meta, dict):
+                            if isinstance(plate_meta.get("bbox_all"), list):
+                                bbox_all = [float(v) for v in plate_meta["bbox_all"]]
+                            raw_colors = plate_meta.get("filament_colors")
+                            if isinstance(raw_colors, list):
+                                clean_cols: list[str] = []
+                                for c in raw_colors:
+                                    col_str = str(c).strip()
+                                    if col_str:
+                                        if not col_str.startswith("#") and len(col_str) in (6, 8):
+                                            col_str = f"#{col_str}"
+                                        clean_cols.append(col_str)
+                                filament_colors = clean_cols
+                            elif isinstance(plate_meta.get("filaments"), list):
+                                clean_cols = []
+                                for f in plate_meta["filaments"]:
+                                    if isinstance(f, dict) and "color" in f:
+                                        col_str = str(f["color"]).strip()
+                                        if not col_str.startswith("#") and len(col_str) in (6, 8):
+                                            col_str = f"#{col_str}"
+                                        clean_cols.append(col_str)
+                                filament_colors = clean_cols
+                            if plate_meta.get("layer_height") is not None:
+                                try:
+                                    json_layer_height = float(plate_meta["layer_height"])
+                                except (ValueError, TypeError):
+                                    pass
+                            elif plate_meta.get("bbox_objects"):
+                                objs = plate_meta["bbox_objects"]
+                                if isinstance(objs, list) and len(objs) > 0 and isinstance(objs[0], dict):
+                                    if objs[0].get("layer_height") is not None:
+                                        try:
+                                            json_layer_height = float(objs[0]["layer_height"])
+                                        except (ValueError, TypeError):
+                                            pass
+                    except Exception as json_err:
+                        logger.debug("Failed parsing plate_1.json from 3MF: %s", json_err)
+
+                total_layers = 0
+                max_z = 0.0
+                gcode_layer_height = 0.2
+                layers: list[dict[str, Any]] = []
+
+                if "Metadata/plate_1.gcode" in namelist:
+                    gcode_text: str | None = None
+                    try:
+                        gcode_text = zf.read("Metadata/plate_1.gcode").decode("utf-8", errors="ignore")
+                        total_layers, max_z, gcode_layer_height, layers = _parse_gcode_layers(gcode_text)
+                    except Exception as gcode_err:
+                        logger.debug("Failed parsing plate_1.gcode: %s", gcode_err)
+                    finally:
+                        del gcode_text
+
+                final_lh = json_layer_height if json_layer_height is not None else gcode_layer_height
+
+                return {
+                    "thumbnail": thumbnail,
+                    "top_view": top_view,
+                    "pick_view": pick_view,
+                    "bbox": bbox_all,
+                    "filament_colors": filament_colors,
+                    "total_layers": total_layers,
+                    "layer_height": round(final_lh, 3) if final_lh else 0.2,
+                    "max_z": round(max_z, 2),
+                    "layers": layers,
+                    "filename": safe_name,
+                    "real_preview_available": True,
+                }
+        except Exception as zip_err:
+            logger.warning("Corrupted or invalid 3MF archive from printer %s: %s", ip, zip_err)
+            return None
     finally:
         try:
-            ftps.quit()
+            buf.seek(0)
+            buf.truncate(0)
+            buf.close()
         except Exception:
-            try:
-                ftps.close()
-            except Exception:
-                pass
-
-    if not download_success or buf.tell() == 0:
-        logger.info("3MF file for '%s' not found on printer %s", safe_name, ip)
-        return None
-
-    # Parse archive in-memory
-    buf.seek(0)
-    try:
-        with zipfile.ZipFile(buf) as zf:
-            namelist = zf.namelist()
-
-            def _extract_image_b64(path: str) -> str | None:
-                if path in namelist:
-                    try:
-                        raw = zf.read(path)
-                        if raw:
-                            b64 = base64.b64encode(raw).decode("ascii")
-                            return f"data:image/png;base64,{b64}"
-                    except Exception as img_err:
-                        logger.debug("Failed reading %s: %s", path, img_err)
-                return None
-
-            thumbnail = _extract_image_b64("Metadata/plate_1.png")
-            if not thumbnail:
-                thumbnail = _extract_image_b64("Metadata/plate_1_small.png")
-            top_view = _extract_image_b64("Metadata/top_1.png")
-            pick_view = _extract_image_b64("Metadata/pick_1.png")
-
-            bbox_all: list[float] = []
-            filament_colors: list[str] = []
-            json_layer_height: float | None = None
-
-            if "Metadata/plate_1.json" in namelist:
-                try:
-                    plate_meta = json.loads(zf.read("Metadata/plate_1.json").decode("utf-8", errors="ignore"))
-                    if isinstance(plate_meta, dict):
-                        if isinstance(plate_meta.get("bbox_all"), list):
-                            bbox_all = [float(v) for v in plate_meta["bbox_all"]]
-                        raw_colors = plate_meta.get("filament_colors")
-                        if isinstance(raw_colors, list):
-                            clean_cols: list[str] = []
-                            for c in raw_colors:
-                                col_str = str(c).strip()
-                                if col_str:
-                                    if not col_str.startswith("#") and len(col_str) in (6, 8):
-                                        col_str = f"#{col_str}"
-                                    clean_cols.append(col_str)
-                            filament_colors = clean_cols
-                        elif isinstance(plate_meta.get("filaments"), list):
-                            clean_cols = []
-                            for f in plate_meta["filaments"]:
-                                if isinstance(f, dict) and "color" in f:
-                                    col_str = str(f["color"]).strip()
-                                    if not col_str.startswith("#") and len(col_str) in (6, 8):
-                                        col_str = f"#{col_str}"
-                                    clean_cols.append(col_str)
-                            filament_colors = clean_cols
-                        if plate_meta.get("layer_height") is not None:
-                            try:
-                                json_layer_height = float(plate_meta["layer_height"])
-                            except (ValueError, TypeError):
-                                pass
-                        elif plate_meta.get("bbox_objects"):
-                            objs = plate_meta["bbox_objects"]
-                            if isinstance(objs, list) and len(objs) > 0 and isinstance(objs[0], dict):
-                                if objs[0].get("layer_height") is not None:
-                                    try:
-                                        json_layer_height = float(objs[0]["layer_height"])
-                                    except (ValueError, TypeError):
-                                        pass
-                except Exception as json_err:
-                    logger.debug("Failed parsing plate_1.json from 3MF: %s", json_err)
-
-            total_layers = 0
-            max_z = 0.0
-            gcode_layer_height = 0.2
-            layers: list[dict[str, Any]] = []
-
-            if "Metadata/plate_1.gcode" in namelist:
-                try:
-                    gcode_text = zf.read("Metadata/plate_1.gcode").decode("utf-8", errors="ignore")
-                    total_layers, max_z, gcode_layer_height, layers = _parse_gcode_layers(gcode_text)
-                except Exception as gcode_err:
-                    logger.debug("Failed parsing plate_1.gcode: %s", gcode_err)
-
-            final_lh = json_layer_height if json_layer_height is not None else gcode_layer_height
-
-            return {
-                "thumbnail": thumbnail,
-                "top_view": top_view,
-                "pick_view": pick_view,
-                "bbox": bbox_all,
-                "filament_colors": filament_colors,
-                "total_layers": total_layers,
-                "layer_height": round(final_lh, 3) if final_lh else 0.2,
-                "max_z": round(max_z, 2),
-                "layers": layers,
-                "filename": safe_name,
-                "real_preview_available": True,
-            }
-    except Exception as zip_err:
-        logger.warning("Corrupted or invalid 3MF archive from printer %s: %s", ip, zip_err)
-        return None
+            pass
+        del buf
 
 
 def _bg_worker(
@@ -838,9 +1207,9 @@ def _bg_worker(
     timeout: float,
 ) -> None:
     """Daemon thread worker performing zero-disk FTPS download and in-memory 3MF parsing."""
-    cache_key = f"{ip}:{cleaned_input}"
-    safe_key = f"{ip}:{safe_name}"
-    base_key = f"{ip}:{base_name}"
+    del cleaned_input
+    canonical_key = f"{ip}:{base_name}"
+    evicted = 0
     try:
         data = _fetch_and_parse_3mf(
             ip=ip,
@@ -852,29 +1221,19 @@ def _bg_worker(
         )
         with _3MF_PREVIEW_LOCK:
             if data is not None and data.get("real_preview_available"):
-                _3MF_PREVIEW_CACHE[cache_key] = data
-                _3MF_PREVIEW_CACHE[safe_key] = data
-                _3MF_PREVIEW_CACHE[base_key] = data
-                _FAILED_ATTEMPTS.pop(cache_key, None)
-                _FAILED_ATTEMPTS.pop(safe_key, None)
-                _FAILED_ATTEMPTS.pop(base_key, None)
+                evicted = _cache_store_locked(ip, base_name, data)
+                _FAILED_ATTEMPTS.pop(canonical_key, None)
             else:
-                fail_time = time.monotonic()
-                _FAILED_ATTEMPTS[cache_key] = fail_time
-                _FAILED_ATTEMPTS[safe_key] = fail_time
-                _FAILED_ATTEMPTS[base_key] = fail_time
+                _FAILED_ATTEMPTS[canonical_key] = time.monotonic()
     except Exception as exc:
         logger.warning("Background 3MF fetch worker error on %s: %s", ip, exc)
         with _3MF_PREVIEW_LOCK:
-            fail_time = time.monotonic()
-            _FAILED_ATTEMPTS[cache_key] = fail_time
-            _FAILED_ATTEMPTS[safe_key] = fail_time
-            _FAILED_ATTEMPTS[base_key] = fail_time
+            _FAILED_ATTEMPTS[canonical_key] = time.monotonic()
     finally:
         with _3MF_PREVIEW_LOCK:
-            _PENDING_DOWNLOADS.discard(cache_key)
-            _PENDING_DOWNLOADS.discard(safe_key)
-            _PENDING_DOWNLOADS.discard(base_key)
+            _PENDING_DOWNLOADS.discard(canonical_key)
+        if evicted > 0:
+            gc.collect()
 
 
 def extract_3mf_preview(
@@ -889,7 +1248,7 @@ def extract_3mf_preview(
 
     Architecture constraint: Zero-Disk Cache.
     Operations use in-memory bytes buffers (io.BytesIO) and zipfile.ZipFile without writing to disk.
-    Cached in RAM (_3MF_PREVIEW_CACHE) keyed by f"{ip}:{filename_or_subtask}".
+    Cached in bounded LRU RAM (_3MF_PREVIEW_CACHE) keyed by canonical f"{ip}:{base_name}".
 
     Args:
         ip: Printer IP address.
@@ -911,30 +1270,23 @@ def extract_3mf_preview(
         logger.warning("Invalid 3MF preview request for '%s': %s", filename_or_subtask, clean_err)
         return {"real_preview_available": False}
 
-    cache_key = f"{ip}:{cleaned_input}"
-    safe_key = f"{ip}:{safe_name}"
-    base_key = f"{ip}:{base_name}"
+    canonical_key = f"{ip}:{base_name}"
 
     with _3MF_PREVIEW_LOCK:
-        if cache_key in _3MF_PREVIEW_CACHE:
-            return _3MF_PREVIEW_CACHE[cache_key]
-        if safe_key in _3MF_PREVIEW_CACHE:
-            return _3MF_PREVIEW_CACHE[safe_key]
-        if base_key in _3MF_PREVIEW_CACHE:
-            return _3MF_PREVIEW_CACHE[base_key]
+        hit = _cache_lookup_locked(ip, base_name, safe_name, cleaned_input)
+        if hit is not None:
+            return hit
 
         if non_blocking:
-            if cache_key in _PENDING_DOWNLOADS or safe_key in _PENDING_DOWNLOADS or base_key in _PENDING_DOWNLOADS:
+            if canonical_key in _PENDING_DOWNLOADS:
                 return {"real_preview_available": False, "loading": True}
 
             now = time.monotonic()
-            fail_time = _FAILED_ATTEMPTS.get(cache_key) or _FAILED_ATTEMPTS.get(safe_key) or _FAILED_ATTEMPTS.get(base_key)
+            fail_time = _FAILED_ATTEMPTS.get(canonical_key)
             if fail_time is not None and (now - fail_time) < _RETRY_INTERVAL:
                 return {"real_preview_available": False}
 
-            _PENDING_DOWNLOADS.add(cache_key)
-            _PENDING_DOWNLOADS.add(safe_key)
-            _PENDING_DOWNLOADS.add(base_key)
+            _PENDING_DOWNLOADS.add(canonical_key)
 
             worker = threading.Thread(
                 target=_bg_worker,
@@ -955,20 +1307,16 @@ def extract_3mf_preview(
         timeout=timeout,
     )
     if data is not None and data.get("real_preview_available"):
+        evicted = 0
         with _3MF_PREVIEW_LOCK:
-            _3MF_PREVIEW_CACHE[cache_key] = data
-            _3MF_PREVIEW_CACHE[safe_key] = data
-            _3MF_PREVIEW_CACHE[base_key] = data
-            _FAILED_ATTEMPTS.pop(cache_key, None)
-            _FAILED_ATTEMPTS.pop(safe_key, None)
-            _FAILED_ATTEMPTS.pop(base_key, None)
+            evicted = _cache_store_locked(ip, base_name, data)
+            _FAILED_ATTEMPTS.pop(canonical_key, None)
+        if evicted > 0:
+            gc.collect()
         return data
     else:
         with _3MF_PREVIEW_LOCK:
-            fail_time = time.monotonic()
-            _FAILED_ATTEMPTS[cache_key] = fail_time
-            _FAILED_ATTEMPTS[safe_key] = fail_time
-            _FAILED_ATTEMPTS[base_key] = fail_time
+            _FAILED_ATTEMPTS[canonical_key] = time.monotonic()
         return {"real_preview_available": False}
 
 

@@ -1,13 +1,14 @@
 # Copyright (c) 2026 Đinh Trung Kiên. All rights reserved.
 """
-# [INPUT]: depends on bambu_mqtt, bambu_ftps, bambu_camera, os, socket, io, threading, time, urllib.parse, logging, typing
-# [OUTPUT]: exports BambuDriver, resolve_printer_identity, get_or_create_mqtt_client, get_or_create_camera_adapter, validate_command, execute_command, probe_state, discover_devices, detect_chamber_camera_support, ExtensionRuntimeError
-# [POS]: Main hardware orchestration driver for Bambu Lab 3D printers and chamber cameras
+# [INPUT]: depends on bambu_mqtt, bambu_ftps, bambu_camera, gc, os, socket, io, threading, time, urllib.parse, logging, typing
+# [OUTPUT]: exports BambuDriver, resolve_printer_identity, get_or_create_mqtt_client, get_or_create_camera_adapter, validate_command, execute_command, probe_state, discover_devices, detect_chamber_camera_support, clear_cache, device_updated, device_deleted, ExtensionRuntimeError
+# [POS]: Main hardware orchestration driver for Bambu Lab 3D printers and chamber cameras with cache cleanup and lifecycle hooks
 # [PROTOCOL]: Update this header on change, then check GEMINI.md
 """
 
 from __future__ import annotations
 
+import gc
 import io
 import logging
 import os
@@ -33,7 +34,15 @@ except Exception:
             self.connection_failed = connection_failed
 
 from bambu_camera import BambuCameraAdapter
-from bambu_ftps import _3MF_PREVIEW_CACHE, extract_3mf_preview, list_sd_files, stream_3mf_to_printer
+from bambu_ftps import (
+    _3MF_PREVIEW_CACHE,
+    clear_3mf_preview_cache,
+    extract_3mf_preview,
+    get_3mf_preview_cache_stats,
+    has_cached_3mf_preview,
+    list_sd_files,
+    stream_3mf_to_printer,
+)
 from bambu_mqtt import (
     BambuMQTTClient,
     detect_bambu_model,
@@ -384,7 +393,11 @@ def _build_effective_config(device: dict[str, Any]) -> dict[str, Any]:
     return effective
 
 
-def get_or_create_mqtt_client(config: dict[str, Any]) -> BambuMQTTClient:
+def get_or_create_mqtt_client(
+    config: dict[str, Any],
+    *,
+    force_reconnect: bool = False,
+) -> BambuMQTTClient:
     """Retrieve existing MQTT connection or establish a new client for a printer."""
     ip = str(config.get("ip_address", "")).strip()
     access_code = str(config.get("access_code", "")).strip()
@@ -416,6 +429,8 @@ def get_or_create_mqtt_client(config: dict[str, Any]) -> BambuMQTTClient:
     if old_client is not None:
         old_client.disconnect()
     if needs_connect:
+        if force_reconnect and hasattr(client, "reset_backoff"):
+            client.reset_backoff()
         client.connect()
     return client
 
@@ -524,6 +539,8 @@ class BambuDriver:
             "upload_print",
             "get_file_preview",
             "get_print_preview",
+            "clear_3mf_cache",
+            "clear_cache",
         }
         if action not in valid_actions:
             raise ValueError(f"Unsupported Bambu command action '{action}'. Valid: {sorted(valid_actions)}")
@@ -617,6 +634,19 @@ class BambuDriver:
             if "file_data" not in command and "file_stream" not in command:
                 raise ValueError(f"Action '{action}' requires in-memory 'file_data' or 'file_stream'.")
 
+        elif action in {"clear_3mf_cache", "clear_cache"}:
+            if "scope" in command and command.get("scope") is not None:
+                scope = str(command.get("scope")).strip().lower()
+                if scope not in {"device", "all"}:
+                    raise ValueError("Action 'clear_3mf_cache' field 'scope' must be 'device' or 'all'.")
+            for key in ("filename", "subtask_name"):
+                val = command.get(key)
+                if val is not None and not isinstance(val, str):
+                    raise ValueError(f"Action '{action}' field '{key}' must be a string.")
+            for bool_key in ("clear_sd_files", "clear_failed"):
+                if bool_key in command and command[bool_key] is not None and not isinstance(command[bool_key], bool):
+                    raise ValueError(f"Action '{action}' field '{bool_key}' must be a boolean.")
+
     @staticmethod
     def execute_command(device: dict[str, Any], command: dict[str, Any]) -> dict[str, Any]:
         """Execute a validated command on the target Bambu Lab device."""
@@ -655,8 +685,22 @@ class BambuDriver:
                 },
             }
 
+        # Handle Cache Clear actions without requiring live MQTT connectivity
+        if action in {"clear_3mf_cache", "clear_cache"}:
+            scope = str(command.get("scope") or "device").strip().lower()
+            target_name = command.get("filename") or command.get("subtask_name") or None
+            clear_sd_files = bool(command.get("clear_sd_files", False))
+            clear_failed = bool(command.get("clear_failed", True))
+            return clear_cache(
+                device=None if scope == "all" else device,
+                scope=scope,
+                filename_or_subtask=str(target_name).strip() if target_name else None,
+                clear_sd_files=clear_sd_files,
+                clear_failed=clear_failed,
+            )
+
         # Handle Printer Schema Commands
-        client = get_or_create_mqtt_client(effective_config)
+        client = get_or_create_mqtt_client(effective_config, force_reconnect=True)
 
         if action == "clear_error":
             client.clear_error()
@@ -951,25 +995,28 @@ class BambuDriver:
 
         # 3MF file and slicer preview extraction
         subtask_name = str(cached.get("subtask_name") or cached.get("gcode_file") or "").strip()
+        status_upper = str(cached.get("status") or "").strip().upper()
         if subtask_name:
             try:
                 ip = str(effective_config.get("ip_address") or "")
                 access_code = str(effective_config.get("access_code") or "")
                 ftps_port = int(effective_config["ftps_port"]) if effective_config.get("ftps_port") else None
-                preview = extract_3mf_preview(ip, access_code, subtask_name, port=ftps_port, non_blocking=True)
-                if preview and (preview.get("thumbnail") or preview.get("layers")):
-                    state_payload["model_thumbnail"] = preview.get("thumbnail")
-                    state_payload["model_top_view"] = preview.get("top_view")
-                    state_payload["model_bbox"] = preview.get("bbox")
-                    state_payload["model_filament_colors"] = preview.get("filament_colors")
-                    state_payload["model_layers"] = preview.get("layers", [])
-                    state_payload["real_preview_available"] = True
-                    state_payload["max_z"] = preview.get("max_z", 0.0)
-                    if state_payload.get("total_layer_num", 0) <= 0 and preview.get("total_layers", 0) > 0:
-                        state_payload["total_layer_num"] = preview["total_layers"]
-                elif preview and preview.get("loading"):
-                    state_payload["model_loading"] = True
-                    state_payload["real_preview_available"] = False
+                is_idle_or_finished = status_upper in {"IDLE", "FINISH", "FAILED"}
+                if not is_idle_or_finished or has_cached_3mf_preview(ip, subtask_name):
+                    preview = extract_3mf_preview(ip, access_code, subtask_name, port=ftps_port, non_blocking=True)
+                    if preview and (preview.get("thumbnail") or preview.get("layers")):
+                        state_payload["model_thumbnail"] = preview.get("thumbnail")
+                        state_payload["model_top_view"] = preview.get("top_view")
+                        state_payload["model_bbox"] = preview.get("bbox")
+                        state_payload["model_filament_colors"] = preview.get("filament_colors")
+                        state_payload["model_layers"] = preview.get("layers", [])
+                        state_payload["real_preview_available"] = True
+                        state_payload["max_z"] = preview.get("max_z", 0.0)
+                        if state_payload.get("total_layer_num", 0) <= 0 and preview.get("total_layers", 0) > 0:
+                            state_payload["total_layer_num"] = preview["total_layers"]
+                    elif preview and preview.get("loading"):
+                        state_payload["model_loading"] = True
+                        state_payload["real_preview_available"] = False
             except Exception as preview_err:
                 logger.debug("Failed extracting 3MF preview in probe_state for %s: %s", subtask_name, preview_err)
 
@@ -1019,6 +1066,202 @@ class BambuDriver:
             })
 
         return discovered
+
+
+def _find_matching_clients_locked(ip: str = "", serial: str = "") -> list[tuple[str, BambuMQTTClient]]:
+    """Find registered MQTT clients matching a device serial or IP (caller holds _REGISTRY_LOCK)."""
+    matches: list[tuple[str, BambuMQTTClient]] = []
+    for key, client in _PRINTER_CLIENTS.items():
+        if (serial and key == serial) or (ip and getattr(client, "ip", "") == ip):
+            matches.append((key, client))
+    return matches
+
+
+def clear_cache(
+    device: dict[str, Any] | None = None,
+    *,
+    ip: str | None = None,
+    scope: str = "device",
+    filename_or_subtask: str | None = None,
+    clear_sd_files: bool = False,
+    clear_failed: bool = True,
+) -> dict[str, Any]:
+    """Clear .3mf preview cache and optional client SD/error state for one printer or all printers."""
+    effective_scope = str(scope or "device").strip().lower()
+    target_ip = str(ip or "").strip()
+    target_serial = ""
+
+    if isinstance(device, dict):
+        cfg = _build_effective_config(device)
+        if not target_ip:
+            target_ip = str(cfg.get("ip_address") or "").strip()
+        target_serial = str(cfg.get("serial_number") or "").strip()
+
+    if effective_scope == "all" or (device is None and not target_ip):
+        cache_ip: str | None = None
+        effective_scope = "all"
+    else:
+        cache_ip = target_ip or None
+
+    cleared = clear_3mf_preview_cache(
+        ip=cache_ip,
+        filename_or_subtask=filename_or_subtask,
+        clear_failed=clear_failed,
+    )
+
+    with _REGISTRY_LOCK:
+        if effective_scope == "all":
+            clients = list(_PRINTER_CLIENTS.values())
+        else:
+            clients = [c for _, c in _find_matching_clients_locked(ip=target_ip, serial=target_serial)]
+
+    for client in clients:
+        try:
+            client.clear_error()
+        except Exception:
+            pass
+        if clear_sd_files:
+            lock = getattr(client, "_lock", None)
+            last_state = getattr(client, "_last_state", None)
+            if isinstance(last_state, dict):
+                if lock is not None:
+                    with lock:
+                        last_state["sd_files"] = []
+                else:
+                    last_state["sd_files"] = []
+
+    gc.collect()
+    return {
+        "status": "ok",
+        "action": "clear_3mf_cache",
+        "scope": effective_scope,
+        "cleared_entries": cleared["cleared_entries"],
+        "remaining_entries": cleared["remaining_entries"],
+        "freed_estimated_bytes": cleared["freed_estimated_bytes"],
+        "remaining_estimated_bytes": cleared["remaining_estimated_bytes"],
+        "cache": get_3mf_preview_cache_stats(),
+    }
+
+
+def _extract_device_identity_fields(device: dict[str, Any] | None) -> tuple[str, str, str]:
+    if not isinstance(device, dict):
+        return "", "", ""
+    cfg = _build_effective_config(device)
+    ip = str(cfg.get("ip_address") or "").strip()
+    access_code = str(cfg.get("access_code") or "").strip()
+    serial = str(cfg.get("serial_number") or "").strip()
+    if not serial and isinstance(device.get("last_state"), dict):
+        serial = str(device["last_state"].get("serial_number") or "").strip()
+    return ip, access_code, serial
+
+
+def device_updated(device: dict[str, Any], previous_device: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Lifecycle hook: clean .3mf caches and recycle stale MQTT/camera clients on device update."""
+    new_ip, new_code, new_serial = _extract_device_identity_fields(device)
+    old_ip, old_code, old_serial = _extract_device_identity_fields(previous_device)
+
+    ips_to_clear: list[str] = []
+    for candidate_ip in (old_ip, new_ip):
+        if candidate_ip and candidate_ip not in ips_to_clear:
+            ips_to_clear.append(candidate_ip)
+
+    clients_to_disconnect: list[BambuMQTTClient] = []
+    explicit_cred_change = bool(
+        previous_device is not None
+        and ((old_ip and new_ip and old_ip != new_ip) or (old_code and new_code and old_code != new_code))
+    )
+
+    with _REGISTRY_LOCK:
+        candidate_keys: set[str] = set()
+        for k, client in _PRINTER_CLIENTS.items():
+            matches_identity = (
+                (old_serial and k == old_serial)
+                or (new_serial and k == new_serial)
+                or (old_ip and getattr(client, "ip", "") == old_ip)
+                or (new_ip and getattr(client, "ip", "") == new_ip)
+            )
+            if not matches_identity:
+                continue
+            client_ip = str(getattr(client, "ip", "") or "").strip()
+            client_code = str(getattr(client, "access_code", "") or "").strip()
+            cred_differs = bool(
+                (new_ip and client_ip != new_ip)
+                or (new_code and client_code != new_code)
+            )
+            if explicit_cred_change or cred_differs:
+                candidate_keys.add(k)
+                if client_ip and client_ip not in ips_to_clear:
+                    ips_to_clear.append(client_ip)
+
+        for k in candidate_keys:
+            removed = _PRINTER_CLIENTS.pop(k, None)
+            if removed is not None:
+                clients_to_disconnect.append(removed)
+            _CAMERA_ADAPTERS.pop(k, None)
+
+        if explicit_cred_change or candidate_keys:
+            for ip_key in ips_to_clear:
+                _RESOLVED_SERIAL_CACHE.pop(ip_key, None)
+
+    for ip_key in ips_to_clear:
+        clear_3mf_preview_cache(ip=ip_key)
+
+    for client in clients_to_disconnect:
+        try:
+            client.disconnect()
+        except Exception:
+            pass
+
+    gc.collect()
+    return {
+        "status": "ok",
+        "cleared_ips": ips_to_clear,
+        "disconnected_clients": len(clients_to_disconnect),
+    }
+
+
+def device_deleted(device: dict[str, Any]) -> dict[str, Any]:
+    """Lifecycle hook: purge .3mf caches, MQTT clients, and camera adapters when a printer is deleted."""
+    ip, _, serial = _extract_device_identity_fields(device)
+    ips_to_clear: list[str] = [ip] if ip else []
+
+    clients_to_disconnect: list[BambuMQTTClient] = []
+    with _REGISTRY_LOCK:
+        client_keys = [k for k, _ in _find_matching_clients_locked(ip=ip, serial=serial)]
+        for k in client_keys:
+            removed = _PRINTER_CLIENTS.pop(k, None)
+            if removed is not None:
+                clients_to_disconnect.append(removed)
+                c_ip = str(getattr(removed, "ip", "") or "").strip()
+                if c_ip and c_ip not in ips_to_clear:
+                    ips_to_clear.append(c_ip)
+
+        cam_keys = [
+            k
+            for k, cam in _CAMERA_ADAPTERS.items()
+            if (serial and k == serial) or (ip and getattr(cam, "ip", "") == ip)
+        ]
+        for k in cam_keys:
+            _CAMERA_ADAPTERS.pop(k, None)
+
+        for ip_key in ips_to_clear:
+            _RESOLVED_SERIAL_CACHE.pop(ip_key, None)
+
+    for ip_key in ips_to_clear:
+        clear_3mf_preview_cache(ip=ip_key)
+
+    for client in clients_to_disconnect:
+        try:
+            client.disconnect()
+        except Exception:
+            pass
+
+    gc.collect()
+    return {
+        "status": "ok",
+        "cleared_ips": ips_to_clear,
+        "disconnected_clients": len(clients_to_disconnect),
+    }
 
 
 # Top-level functional hooks bound to BambuDriver

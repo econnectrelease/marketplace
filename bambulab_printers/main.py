@@ -1,9 +1,9 @@
 # Copyright (c) 2026 Đinh Trung Kiên. All rights reserved.
 """
-# [INPUT]: depends on driver (validate_command, execute_command, probe_state, discover_devices, detect_chamber_camera_support), json, os, sys
-# [OUTPUT]: exports entrypoint hooks for E-Connect runtime (validate_command, execute_command, probe_state, discover_devices, detect_chamber_camera_support)
+# [INPUT]: depends on driver (validate_command, execute_command, probe_state, discover_devices, detect_chamber_camera_support, clear_cache, device_updated, device_deleted), json, os, sys
+# [OUTPUT]: exports entrypoint hooks for E-Connect runtime (validate_command, execute_command, probe_state, discover_devices, detect_chamber_camera_support, clear_cache, device_updated, device_deleted)
 # [POS]: Extension entrypoint module for econnect_extensions/bambulab_printers
-# [PROTOCOL]: Update this header on change
+# [PROTOCOL]: Update this header on change, then check GEMINI.md
 """
 
 from __future__ import annotations
@@ -14,6 +14,9 @@ import sys
 from typing import Any
 
 from driver import (
+    clear_cache as driver_clear_cache,
+    device_deleted as driver_device_deleted,
+    device_updated as driver_device_updated,
     discover_devices as driver_discover_devices,
     execute_command as driver_execute_command,
     probe_state as driver_probe_state,
@@ -39,6 +42,36 @@ def probe_state(device: dict[str, Any]) -> dict[str, Any]:
 def discover_devices() -> list[dict[str, Any]]:
     """Scan local network via SSDP (with mDNS fallback) for Bambu Lab 3D printers."""
     return driver_discover_devices()
+
+
+def clear_cache(
+    device: dict[str, Any] | None = None,
+    *,
+    ip: str | None = None,
+    scope: str = "device",
+    filename_or_subtask: str | None = None,
+    clear_sd_files: bool = False,
+    clear_failed: bool = True,
+) -> dict[str, Any]:
+    """Clear .3mf preview cache for a device or all devices."""
+    return driver_clear_cache(
+        device,
+        ip=ip,
+        scope=scope,
+        filename_or_subtask=filename_or_subtask,
+        clear_sd_files=clear_sd_files,
+        clear_failed=clear_failed,
+    )
+
+
+def device_updated(device: dict[str, Any], previous_device: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Lifecycle hook triggered when a Bambu Lab device configuration is updated."""
+    return driver_device_updated(device, previous_device)
+
+
+def device_deleted(device: dict[str, Any]) -> dict[str, Any]:
+    """Lifecycle hook triggered when a Bambu Lab device is removed."""
+    return driver_device_deleted(device)
 
 
 def detect_chamber_camera_support(serial_number: str, model: str | None = None) -> dict[str, Any]:

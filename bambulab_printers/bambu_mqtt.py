@@ -2,7 +2,7 @@
 """
 # [INPUT]: depends on ipaddress, socket, ssl, json, os, time, threading, logging, typing (and optional cryptography, paho.mqtt.client)
 # [OUTPUT]: exports BambuMQTTClient, NotificationService, BAMBU_STAGE_MAP, detect_bambu_model, detect_chamber_camera_support, get_bambu_model_capabilities, resolve_serial_from_tls, is_valid_bambu_serial, format_hms_code
-# [POS]: MQTT telemetry, TLS serial resolution, and command transport client for Bambu Lab 3D printers
+# [POS]: MQTT telemetry, exponential connect backoff with log rate-limiting, TLS serial resolution, and command transport client for Bambu Lab 3D printers
 # [PROTOCOL]: Update this header on change, then check GEMINI.md
 """
 
@@ -467,6 +467,10 @@ class BambuMQTTClient:
         self._last_error: str | None = None
         self._auth_error: str | None = None
         self._sequence_id: int = int(time.time() * 1000) % 1000000
+        self._consecutive_connect_failures: int = 0
+        self._next_connect_allowed_at: float = 0.0
+        self._last_connect_error_log_at: float = 0.0
+        self._last_disconnect_log_at: float = 0.0
 
     def _next_sequence_id(self) -> str:
         """Return dynamic incrementing sequence ID for Bambu MQTT command payloads."""
@@ -490,11 +494,26 @@ class BambuMQTTClient:
         with self._lock:
             return self._last_error
 
+    def reset_backoff(self) -> None:
+        """Reset exponential connect backoff so the next reconnect attempt runs immediately."""
+        with self._lock:
+            self._consecutive_connect_failures = 0
+            self._next_connect_allowed_at = 0.0
+
+    def _record_connect_failure_locked(self) -> float:
+        """Increment failure count and schedule exponential backoff (15s -> 30s -> 60s -> 120s)."""
+        self._consecutive_connect_failures += 1
+        delay = min(120.0, 15.0 * (2 ** (self._consecutive_connect_failures - 1)))
+        self._next_connect_allowed_at = time.monotonic() + delay
+        return delay
+
     def clear_error(self) -> None:
-        """Clear recorded error state."""
+        """Clear recorded error state and reset connect backoff."""
         with self._lock:
             self._last_error = None
             self._auth_error = None
+            self._consecutive_connect_failures = 0
+            self._next_connect_allowed_at = 0.0
             self._last_state["dev_mode_required"] = False
             self._last_state["last_error"] = None
             self._last_state["hms_errors"] = []
@@ -521,7 +540,12 @@ class BambuMQTTClient:
         except Exception:
             pass
 
-    def connect(self, timeout: float | None = None, telemetry_wait: float | None = None) -> bool:
+    def connect(
+        self,
+        timeout: float | None = None,
+        telemetry_wait: float | None = None,
+        force: bool = False,
+    ) -> bool:
         """Connect to the printer's local MQTT broker over TLS port 8883."""
         if timeout is None:
             timeout = float(os.getenv("BAMBU_MQTT_TIMEOUT", "5.0"))
@@ -533,12 +557,17 @@ class BambuMQTTClient:
             with self._lock:
                 self._connected = True
                 self._auth_error = None
+                self._consecutive_connect_failures = 0
+                self._next_connect_allowed_at = 0.0
             return True
 
         old_client: Any = None
+        now = time.monotonic()
         with self._lock:
             if self._connected and self._client is not None:
                 return True
+            if not force and self._consecutive_connect_failures > 0 and now < self._next_connect_allowed_at:
+                return False
             if self._client is not None:
                 old_client = self._client
                 self._client = None
@@ -587,13 +616,34 @@ class BambuMQTTClient:
             client.connect(self.ip, mqtt_port, keepalive=60)
             client.loop_start()
         except Exception as exc:
-            logger.error("Failed to connect MQTT to Bambu printer %s: %s", self.ip, exc)
+            log_now = time.monotonic()
             with self._lock:
                 if self._client is client:
                     self._client = None
                 self._connected = False
                 if not self._auth_error:
                     self._last_error = f"MQTT connection failed: {exc}"
+                delay = self._record_connect_failure_locked()
+                should_log_error = (
+                    self._consecutive_connect_failures == 1
+                    or (log_now - self._last_connect_error_log_at) >= 120.0
+                )
+                if should_log_error:
+                    self._last_connect_error_log_at = log_now
+            if should_log_error:
+                logger.error(
+                    "Failed to connect MQTT to Bambu printer %s (next retry in %.0fs): %s",
+                    self.ip,
+                    delay,
+                    exc,
+                )
+            else:
+                logger.debug(
+                    "MQTT connect retry suppressed/failed for %s (next retry in %.0fs): %s",
+                    self.ip,
+                    delay,
+                    exc,
+                )
             self._cleanup_paho_client(client)
             return False
 
@@ -603,10 +653,17 @@ class BambuMQTTClient:
         with self._lock:
             auth_err = self._auth_error
             connected = self._connected
+            if auth_err or not connected:
+                self._record_connect_failure_locked()
 
         if auth_err or not connected:
             self.disconnect()
             return False
+
+        with self._lock:
+            self._consecutive_connect_failures = 0
+            self._next_connect_allowed_at = 0.0
+            self._last_connect_error_log_at = 0.0
 
         if telemetry_wait > 0:
             self._telemetry_event.wait(timeout=telemetry_wait)
@@ -644,6 +701,9 @@ class BambuMQTTClient:
             if self._client is not None and client is not self._client:
                 return
             self._auth_error = None
+            self._consecutive_connect_failures = 0
+            self._next_connect_allowed_at = 0.0
+            self._last_connect_error_log_at = 0.0
             if (
                 self._last_error
                 and not str(self._last_error).startswith("ACS_DENIED")
@@ -658,11 +718,18 @@ class BambuMQTTClient:
         self.request_full_status()
 
     def _on_disconnect(self, client: Any, userdata: Any, flags: Any = None, rc: Any = None, properties: Any = None) -> None:
-        logger.warning("Disconnected from Bambu Lab printer %s MQTT", self.ip)
+        now = time.monotonic()
+        should_log = False
         with self._lock:
             if self._client is not None and client is not self._client:
                 return
+            was_connected = self._connected
             self._connected = False
+            if was_connected and (now - self._last_disconnect_log_at) >= 15.0:
+                self._last_disconnect_log_at = now
+                should_log = True
+        if should_log:
+            logger.warning("Disconnected from Bambu Lab printer %s MQTT", self.ip)
         self._connect_event.set()
 
     def _on_message(self, client: Any, userdata: Any, msg: Any) -> None:
