@@ -46,6 +46,20 @@ class _DownloadSizeLimitExceeded(RuntimeError):
     """Raised internally when an FTPS .3mf download exceeds BAMBU_3MF_MAX_DOWNLOAD_BYTES."""
 
 
+class _TransferDeadlineExceeded(TimeoutError):
+    """Raised internally when an FTPS operation exceeds its overall wall-clock deadline."""
+
+
+def _remaining_deadline(deadline: float | None, minimum: float = 0.2) -> float | None:
+    """Return remaining seconds until deadline, raising _TransferDeadlineExceeded if expired."""
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _TransferDeadlineExceeded("FTPS operation exceeded overall timeout deadline.")
+    return max(minimum, remaining)
+
+
 def _get_env_int(name: str, default: int, minimum: int = 0) -> int:
     raw = os.getenv(name)
     if raw is None or not raw.strip():
@@ -259,6 +273,7 @@ class ImplicitFTP_TLS(ftplib.FTP_TLS):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._sock = None
+        self._deadline: float | None = None
 
     def connect(self, host: str = "", port: int = 990, timeout: float = -999) -> str:
         """Establish an implicit TLS connection to the Bambu FTPS server."""
@@ -269,8 +284,13 @@ class ImplicitFTP_TLS(ftplib.FTP_TLS):
         if timeout != -999:
             self.timeout = timeout
 
+        connect_timeout = self.timeout
+        rem = _remaining_deadline(self._deadline)
+        if rem is not None:
+            connect_timeout = min(float(connect_timeout), rem) if isinstance(connect_timeout, (int, float)) and connect_timeout > 0 else rem
+
         # Create base TCP connection
-        raw_sock = socket.create_connection((self.host, self.port), self.timeout)
+        raw_sock = socket.create_connection((self.host, self.port), connect_timeout)
 
         # Build SSL context with certificate verification disabled for printer LAN self-signed certs
         if self.context is None:
@@ -281,6 +301,9 @@ class ImplicitFTP_TLS(ftplib.FTP_TLS):
 
         # Wrap raw socket in TLS before reading the welcome message
         self.sock = self.context.wrap_socket(raw_sock, server_hostname=self.host)
+        rem = _remaining_deadline(self._deadline)
+        if rem is not None:
+            self.sock.settimeout(rem)
         self.af = self.sock.family
         self.file = self.sock.makefile("r", encoding=self.encoding)
 
@@ -294,6 +317,12 @@ class ImplicitFTP_TLS(ftplib.FTP_TLS):
         Bambu Lab printer FTPS server strictly requires that the SSL session of the
         data connection matches the control channel SSL session.
         """
+        rem = _remaining_deadline(self._deadline)
+        if rem is not None and getattr(self, "sock", None) is not None:
+            try:
+                self.sock.settimeout(rem)
+            except Exception:
+                pass
         conn, size = super().ntransfercmd(cmd, rest)
         if self._prot_p and not isinstance(conn, ssl.SSLSocket):
             # Enforce TLS session reuse on data socket
@@ -303,7 +332,32 @@ class ImplicitFTP_TLS(ftplib.FTP_TLS):
                 server_hostname=self.host,
                 session=session,
             )
+        rem = _remaining_deadline(self._deadline)
+        if rem is not None:
+            try:
+                conn.settimeout(rem)
+            except Exception:
+                pass
         return conn, size
+
+    def storbinary(
+        self,
+        cmd: str,
+        fp: BinaryIO,
+        blocksize: int = 8192,
+        callback: Any = None,
+        rest: int | None = None,
+    ) -> str:
+        """Stream binary data while enforcing the overall transfer deadline between blocks."""
+        if self._deadline is None:
+            return super().storbinary(cmd, fp, blocksize=blocksize, callback=callback, rest=rest)
+
+        def _deadline_callback(block: bytes) -> None:
+            _remaining_deadline(self._deadline)
+            if callback is not None:
+                callback(block)
+
+        return super().storbinary(cmd, fp, blocksize=blocksize, callback=_deadline_callback, rest=rest)
 
 
 def stream_3mf_to_printer(
@@ -311,7 +365,7 @@ def stream_3mf_to_printer(
     access_code: str,
     file_stream: BinaryIO | io.BytesIO,
     filename: str,
-    timeout: float = 30.0,
+    timeout: float = 8.0,
     port: int | None = None,
 ) -> bool:
     """Stream a .3mf sliced file from an in-memory buffer directly to the printer's SD card.
@@ -326,7 +380,7 @@ def stream_3mf_to_printer(
         access_code: LAN Access Code.
         file_stream: In-memory binary file buffer.
         filename: Target filename on the SD card (e.g. 'plate_1.gcode.3mf').
-        timeout: Network socket timeout in seconds.
+        timeout: Overall network deadline and socket timeout in seconds.
         port: Optional FTPS port override (defaults to BAMBU_FTPS_PORT or 990).
 
     Returns:
@@ -344,12 +398,17 @@ def stream_3mf_to_printer(
 
     logger.info("Starting Zero-Disk FTPS upload of '%s' to printer %s", safe_filename, ip)
 
+    deadline = time.monotonic() + max(0.5, float(timeout))
     ftps_port = port if port is not None else int(os.getenv("BAMBU_FTPS_PORT", "990"))
     ftps = ImplicitFTP_TLS(timeout=timeout)
+    ftps._deadline = deadline
     try:
         ftps.connect(host=ip, port=ftps_port)
+        _remaining_deadline(deadline)
         ftps.login(user="bblp", passwd=access_code)
+        _remaining_deadline(deadline)
         ftps.prot_p()  # Enforce Private data channel protection
+        _remaining_deadline(deadline)
 
         # Seek to beginning of stream if possible
         if hasattr(file_stream, "seek"):
@@ -376,39 +435,41 @@ def list_sd_files(
     ip: str,
     access_code: str,
     directory: str = "/",
-    timeout: float = 10.0,
+    timeout: float = 8.0,
     port: int | None = None,
 ) -> list[dict[str, Any]]:
     """List 3D printable files (.3mf, .gcode) on the printer's MicroSD card via FTPS.
 
     Connects using Implicit TLS on port 990, logs in with bblp credentials, and lists
-    files using ftps.mlsd() with a fallback to ftps.nlst().
+    files using ftps.mlsd() with a fallback to ftps.nlst(). When listing "/" returns
+    no printable files after a successful login, also checks "/cache" as fallback.
 
     Args:
         ip: Printer IP address.
         access_code: LAN Access Code.
         directory: Target directory on the SD card (default "/").
-        timeout: Network socket timeout in seconds.
+        timeout: Overall network deadline and socket timeout in seconds.
         port: Optional FTPS port override (defaults to BAMBU_FTPS_PORT or 990).
 
     Returns:
         list[dict[str, Any]]: List of file records:
             [{"name": "cube.3mf", "path": "cube.3mf", "size": 1024000, "modify": "..."}]
     """
+    deadline = time.monotonic() + max(0.5, float(timeout))
     ftps_port = port if port is not None else int(os.getenv("BAMBU_FTPS_PORT", "990"))
     ftps = ImplicitFTP_TLS(timeout=timeout)
-    results: list[dict[str, Any]] = []
+    ftps._deadline = deadline
 
     clean_dir = directory.strip() or "/"
-    try:
-        ftps.connect(host=ip, port=ftps_port)
-        ftps.login(user="bblp", passwd=access_code)
-        ftps.prot_p()
 
+    def _scan_dir(target_dir: str) -> list[dict[str, Any]]:
+        dir_results: list[dict[str, Any]] = []
         use_nlst = False
         try:
-            entries = list(ftps.mlsd(clean_dir))
+            entries = list(ftps.mlsd(target_dir))
             for name, facts in entries:
+                if time.monotonic() > deadline:
+                    break
                 if facts.get("type") in ("dir", "pdir", "cdir"):
                     continue
                 clean_name = os.path.basename(name.replace("\\", "/")).lstrip("/")
@@ -421,37 +482,56 @@ def list_sd_files(
                     except (ValueError, TypeError):
                         size = 0
                     modify = str(facts.get("modify", ""))
-                    item_path = f"{clean_dir.rstrip('/')}/{clean_name}".lstrip("/") if clean_dir.strip("/") else clean_name
-                    results.append({
+                    item_path = f"{target_dir.rstrip('/')}/{clean_name}".lstrip("/") if target_dir.strip("/") else clean_name
+                    dir_results.append({
                         "name": clean_name,
                         "path": item_path,
                         "size": size,
                         "modify": modify,
                     })
         except Exception as mlsd_err:
-            logger.debug("mlsd failed on %s, falling back to nlst: %s", ip, mlsd_err)
+            logger.debug("mlsd failed on %s (%s), falling back to nlst: %s", ip, target_dir, mlsd_err)
             use_nlst = True
 
-        if use_nlst:
-            raw_entries = ftps.nlst(clean_dir)
+        if use_nlst and time.monotonic() < deadline:
+            raw_entries = ftps.nlst(target_dir)
             for entry in raw_entries:
+                if time.monotonic() > deadline:
+                    break
                 clean_name = os.path.basename(entry.replace("\\", "/")).lstrip("/")
                 if not clean_name or clean_name.startswith("."):
                     continue
                 lower_name = clean_name.lower()
                 if lower_name.endswith(".3mf") or lower_name.endswith(".gcode"):
-                    item_path = f"{clean_dir.rstrip('/')}/{clean_name}".lstrip("/") if clean_dir.strip("/") else clean_name
+                    item_path = f"{target_dir.rstrip('/')}/{clean_name}".lstrip("/") if target_dir.strip("/") else clean_name
                     size = 0
                     try:
-                        size = ftps.size(entry) or 0
+                        if time.monotonic() < deadline:
+                            size = ftps.size(entry) or 0
                     except Exception:
                         pass
-                    results.append({
+                    dir_results.append({
                         "name": clean_name,
                         "path": item_path,
                         "size": size,
                         "modify": "",
                     })
+        return dir_results
+
+    try:
+        ftps.connect(host=ip, port=ftps_port)
+        _remaining_deadline(deadline)
+        ftps.login(user="bblp", passwd=access_code)
+        _remaining_deadline(deadline)
+        ftps.prot_p()
+        _remaining_deadline(deadline)
+
+        results = _scan_dir(clean_dir)
+        if not results and clean_dir == "/" and time.monotonic() < deadline:
+            try:
+                results = _scan_dir("/cache")
+            except Exception as cache_err:
+                logger.debug("Fallback /cache listing skipped on %s: %s", ip, cache_err)
 
         return results
     except Exception as exc:
@@ -1016,32 +1096,44 @@ def _fetch_and_parse_3mf(
     candidate_paths: list[str],
     safe_name: str,
     port: int | None = None,
-    timeout: float = 10.0,
+    timeout: float = 8.0,
 ) -> dict[str, Any] | None:
     """Download .3mf archive from printer SD card to an in-memory buffer and parse preview data.
 
     Architecture constraint: Zero-Disk Cache.
     All transfers and extractions operate strictly within memory buffers (io.BytesIO).
     """
+    deadline = time.monotonic() + max(0.5, float(timeout))
     ftps_port = port if port is not None else int(os.getenv("BAMBU_FTPS_PORT", "990"))
     max_download_bytes = _get_max_download_bytes()
     ftps = ImplicitFTP_TLS(timeout=timeout)
+    ftps._deadline = deadline
     buf = io.BytesIO()
     download_success = False
 
     try:
         try:
             ftps.connect(host=ip, port=ftps_port)
+            _remaining_deadline(deadline)
             ftps.login(user="bblp", passwd=access_code)
+            _remaining_deadline(deadline)
             ftps.prot_p()
+            _remaining_deadline(deadline)
 
             for candidate in candidate_paths:
+                if time.monotonic() >= deadline:
+                    logger.warning("Aborting .3mf preview fetch on %s: overall deadline exceeded", ip)
+                    break
                 buf.seek(0)
                 buf.truncate(0)
                 downloaded = 0
 
                 def _write_chunk(chunk: bytes) -> None:
                     nonlocal downloaded
+                    if time.monotonic() > deadline:
+                        raise _TransferDeadlineExceeded(
+                            f"3MF archive '{safe_name}' download exceeded {timeout:.1f}s deadline"
+                        )
                     downloaded += len(chunk)
                     if max_download_bytes > 0 and downloaded > max_download_bytes:
                         raise _DownloadSizeLimitExceeded(
@@ -1055,8 +1147,8 @@ def _fetch_and_parse_3mf(
                         download_success = True
                         logger.info("Successfully fetched .3mf preview from %s (%d bytes)", candidate, buf.tell())
                         break
-                except _DownloadSizeLimitExceeded as limit_err:
-                    logger.warning("Aborting oversized .3mf download from %s (%s): %s", ip, candidate, limit_err)
+                except (_DownloadSizeLimitExceeded, _TransferDeadlineExceeded) as abort_err:
+                    logger.warning("Aborting .3mf download from %s (%s): %s", ip, candidate, abort_err)
                     try:
                         ftps.abort()
                     except Exception:
@@ -1067,6 +1159,8 @@ def _fetch_and_parse_3mf(
                     return None
                 except Exception as retr_err:
                     logger.debug("Candidate %s not found on printer %s: %s", candidate, ip, retr_err)
+                    if time.monotonic() >= deadline:
+                        return None
                     continue
         except Exception as exc:
             logger.warning("FTPS connection error fetching preview from printer %s: %s", ip, exc)
@@ -1241,7 +1335,7 @@ def extract_3mf_preview(
     access_code: str,
     filename_or_subtask: str,
     port: int | None = None,
-    timeout: float = 10.0,
+    timeout: float = 8.0,
     non_blocking: bool = False,
 ) -> dict[str, Any]:
     """Extract slicer preview images, real G-code layers, bbox, and layer count from a .3mf file on SD card.

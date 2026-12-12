@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Đinh Trung Kiên. All rights reserved.
 """
 # [INPUT]: depends on os, ssl, socket, struct, threading, typing, logging, time
-# [OUTPUT]: exports BambuCameraAdapter, JPEG_SOI, JPEG_EOI
+# [OUTPUT]: exports BambuCameraAdapter, JPEG_SOI, JPEG_EOI, MAX_FRAME_BYTES
 # [POS]: Camera feed adapter supporting A1/P1 (Port 6000 TLS) and X1 Series (Port 322 RTSPS)
 # [PROTOCOL]: Update this header on change
 """
@@ -21,6 +21,7 @@ logger = logging.getLogger("econnect.bambulab.camera")
 
 JPEG_SOI = b"\xff\xd8"
 JPEG_EOI = b"\xff\xd9"
+MAX_FRAME_BYTES = 10 * 1024 * 1024
 
 
 class BambuCameraAdapter:
@@ -35,14 +36,14 @@ class BambuCameraAdapter:
     def __init__(
         self,
         ip: str,
-        access_code: str,
+        access_code: str = "",
         serial_number: str = "",
         model: str = "P1S",
     ) -> None:
         self.ip = ip
         self.access_code = access_code
         self.serial_number = serial_number
-        self.model = model.upper()
+        self.model = (model or "P1S").upper()
         self._last_frame: bytes | None = None
         self._lock = threading.Lock()
         self._running = False
@@ -79,7 +80,7 @@ class BambuCameraAdapter:
         user_bytes = "bblp".encode("ascii")[:31]
         packet[16 : 16 + len(user_bytes)] = user_bytes
 
-        code_bytes = self.access_code.encode("ascii")[:31]
+        code_bytes = (self.access_code or "").encode("utf-8", errors="ignore")[:31]
         packet[48 : 48 + len(code_bytes)] = code_bytes
 
         return bytes(packet)
@@ -106,12 +107,12 @@ class BambuCameraAdapter:
         camera_port = int(os.getenv("BAMBU_CAMERA_PORT", "6000"))
         raw_sock: socket.socket | None = None
         tls_sock: ssl.SSLSocket | None = None
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout
         try:
             raw_sock = socket.create_connection((self.ip, camera_port), timeout=max(0.2, timeout))
             tls_sock = ctx.wrap_socket(raw_sock, server_hostname=self.ip)
 
-            remaining = deadline - time.time()
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
             tls_sock.settimeout(max(0.2, remaining))
@@ -121,10 +122,9 @@ class BambuCameraAdapter:
             tls_sock.sendall(auth_packet)
 
             buffer = bytearray()
-            max_frame_bytes = 10 * 1024 * 1024
 
-            while time.time() < deadline:
-                remaining = deadline - time.time()
+            while time.monotonic() < deadline:
+                remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 tls_sock.settimeout(max(0.2, remaining))
@@ -145,13 +145,26 @@ class BambuCameraAdapter:
 
                 eoi_idx = buffer.find(JPEG_EOI, soi_idx + 2)
                 if eoi_idx != -1:
+                    if eoi_idx + 2 > MAX_FRAME_BYTES:
+                        logger.warning(
+                            "Camera frame exceeded %d bytes for %s:%d; aborting",
+                            MAX_FRAME_BYTES,
+                            self.ip,
+                            camera_port,
+                        )
+                        return None
                     frame_bytes = bytes(buffer[soi_idx : eoi_idx + 2])
                     with self._lock:
                         self._last_frame = frame_bytes
                     return frame_bytes
 
-                if len(buffer) > max_frame_bytes:
-                    logger.warning("Camera frame exceeded %d bytes for %s:%d; aborting", max_frame_bytes, self.ip, camera_port)
+                if len(buffer) > MAX_FRAME_BYTES:
+                    logger.warning(
+                        "Camera frame exceeded %d bytes for %s:%d; aborting",
+                        MAX_FRAME_BYTES,
+                        self.ip,
+                        camera_port,
+                    )
                     return None
             return None
         except (socket.timeout, TimeoutError):
@@ -178,6 +191,12 @@ class BambuCameraAdapter:
         with self._lock:
             if self._last_frame is not None:
                 return self._last_frame
+
+        if self.is_x1_series:
+            logger.debug(
+                "X1 series camera snapshot for %s has no cached frame; returning fallback placeholder",
+                self.ip,
+            )
 
         # Fallback JPEG placeholder frame if camera is unavailable or sleeping
         return self._generate_fallback_snapshot()
@@ -211,15 +230,44 @@ class BambuCameraAdapter:
                             if len(buffer) > 1:
                                 del buffer[:-1]
                             break
+                        if soi_idx > 0:
+                            del buffer[:soi_idx]
+                            soi_idx = 0
+
                         eoi_idx = buffer.find(JPEG_EOI, soi_idx + 2)
                         if eoi_idx == -1:
-                            # Incomplete frame, wait for more chunks
-                            if soi_idx > 0:
-                                del buffer[:soi_idx]
+                            # Incomplete frame; prevent unbounded memory growth if EOI never arrives
+                            if len(buffer) > MAX_FRAME_BYTES:
+                                next_soi = buffer.find(JPEG_SOI, 2)
+                                if next_soi != -1:
+                                    del buffer[:next_soi]
+                                    continue
+                                logger.warning(
+                                    "Camera stream buffer exceeded %d bytes without EOI for %s:%d; resetting buffer",
+                                    MAX_FRAME_BYTES,
+                                    self.ip,
+                                    camera_port,
+                                )
+                                if buffer[-1:] == b"\xff":
+                                    del buffer[:-1]
+                                else:
+                                    buffer.clear()
                             break
 
-                        frame_bytes = bytes(buffer[soi_idx : eoi_idx + 2])
-                        del buffer[: eoi_idx + 2]
+                        frame_end = eoi_idx + 2
+                        if frame_end > MAX_FRAME_BYTES:
+                            logger.warning(
+                                "Camera stream frame (%d bytes) exceeded %d bytes for %s:%d; dropping frame",
+                                frame_end,
+                                MAX_FRAME_BYTES,
+                                self.ip,
+                                camera_port,
+                            )
+                            del buffer[:frame_end]
+                            continue
+
+                        frame_bytes = bytes(buffer[:frame_end])
+                        del buffer[:frame_end]
 
                         with self._lock:
                             self._last_frame = frame_bytes
