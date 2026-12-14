@@ -63,46 +63,54 @@ UNKNOWN_AUTH_FAILURE_COOLDOWN_SECONDS = 60.0
 _AUTH_FAILURES: dict[str, dict[str, Any]] = {}
 
 _AUTH_ERROR_MESSAGES: dict[int, str] = {
-    400: "Sai tên đăng nhập hoặc mật khẩu Synology DSM. Kiểm tra lại tài khoản trong cấu hình thiết bị.",
-    401: "Tài khoản DSM này đã bị vô hiệu hóa trên NAS. Bật lại tài khoản trong DSM hoặc dùng tài khoản khác.",
-    402: "Tài khoản DSM này không được phép đăng nhập. Cấp quyền truy cập DSM cho tài khoản hoặc dùng tài khoản quản trị.",
-    403: (
-        "Tài khoản NAS đang bật xác thực 2 bước (2FA) và NAS không còn tin cậy E-Connect. "
-        "Nhập mã OTP 6 số hiện tại vào cấu hình thiết bị để liên kết lại."
-    ),
-    404: "Mã OTP không đúng hoặc đã hết hạn. Nhập mã OTP mới từ ứng dụng xác thực rồi lưu lại cấu hình.",
-    406: (
-        "NAS bắt buộc tài khoản này phải bật xác thực 2 bước. "
-        "Bật 2FA cho tài khoản trong DSM rồi nhập mã OTP vào cấu hình thiết bị."
-    ),
-    407: (
-        "NAS đang chặn địa chỉ IP của E-Connect (DSM Auto Block) vì đăng nhập sai nhiều lần. "
-        "Vào DSM > Control Panel > Security > Protection > Auto Block > Allow/Block List, "
-        "xóa IP của máy chủ E-Connect khỏi Block List và thêm nó vào Allow List."
-    ),
-    408: "Mật khẩu tài khoản DSM đã hết hạn và không thể tự đổi. Đặt lại mật khẩu trong DSM rồi cập nhật cấu hình.",
-    409: "Mật khẩu tài khoản DSM đã hết hạn. Đăng nhập DSM để đổi mật khẩu rồi cập nhật cấu hình thiết bị.",
-    410: "DSM yêu cầu đổi mật khẩu cho tài khoản này. Đăng nhập DSM để đổi mật khẩu rồi cập nhật cấu hình thiết bị.",
+    400: "Wrong Synology DSM username or password. Check the account in the device configuration.",
+    401: "This DSM account is disabled on the NAS. Re-enable it in DSM or use another account.",
+    402: "This DSM account is not allowed to sign in. Grant it DSM access or use an administrator account.",
+    403: "The NAS account has 2-step verification (2FA) on and the NAS no longer trusts E-Connect. Enter the current 6-digit OTP code in the device configuration to link it again.",
+    404: "The OTP code is wrong or expired. Enter a new code from your authenticator app and save the configuration.",
+    406: "The NAS requires 2-step verification for this account. Turn on 2FA for the account in DSM, then enter the OTP code in the device configuration.",
+    407: "The NAS is blocking E-Connect's IP address (DSM Auto Block) after repeated failed sign-ins. In DSM go to Control Panel > Security > Protection > Auto Block > Allow/Block List, remove the E-Connect server's IP from the Block List and add it to the Allow List.",
+    408: "The DSM account password has expired and cannot be changed by the user. Reset it in DSM, then update the configuration.",
+    409: "The DSM account password has expired. Sign in to DSM to change it, then update the device configuration.",
+    410: "DSM requires a password change for this account. Sign in to DSM to change it, then update the device configuration.",
 }
+MESSAGES_EN: dict[str, str] = {
+    "error.tls_untrusted": "The NAS HTTPS certificate is not trusted (usually Synology's default self-signed certificate). Turn off \"Verify TLS/SSL\" in the device configuration, or install a valid certificate on the NAS.",
+    "error.tls_handshake": "Could not establish an HTTPS connection to the NAS on port {port}. Check the DSM address: HTTPS uses port 5001, HTTP uses port 5000.",
+    "error.timeout": "The NAS did not respond within {seconds} seconds. Check that it is on and on the same network as the E-Connect server.",
+    "error.refused": "The NAS refused the connection on port {port}. Check the DSM port in the configuration and that the NAS is on.",
+    "error.dns": "The NAS address could not be found. Check the DSM host name or IP address in the configuration.",
+    "error.unreachable": "There is no network route to the NAS. Check that it is on and on the same network as the E-Connect server.",
+    "error.connect": "Could not connect to the NAS ({reason}).",
+}
+_COOLDOWN_NOTE = " E-Connect pauses login retries for about {minutes} min so the NAS does not block its IP; save the device config to retry now."
 
 
-def _auth_error_message(code: Any) -> str:
+class _Message:
+    """English default text plus the key/params of its translation in locales/*.json (messages)."""
+
+    def __init__(self, key: str, text: str, **params: Any) -> None:
+        self.key = key
+        self.params = params
+        self.text = text.format(**params) if params else text
+
+    def __str__(self) -> str:
+        return self.text
+
+
+def _auth_error_message(code: Any, minutes: int) -> _Message:
     if isinstance(code, int) and code in _AUTH_ERROR_MESSAGES:
-        return _AUTH_ERROR_MESSAGES[code]
-    return f"NAS từ chối đăng nhập (mã lỗi DSM {code})."
+        return _Message(f"error.auth.{code}", _AUTH_ERROR_MESSAGES[code] + _COOLDOWN_NOTE, minutes=minutes)
+    return _Message("error.auth.unknown", "The NAS rejected the sign-in (DSM error {code})." + _COOLDOWN_NOTE, code=str(code), minutes=minutes)
+
+
+def _cooldown_minutes(seconds: float) -> int:
+    return max(1, round(seconds / 60))
 
 
 def _secret_fingerprint(config: dict[str, Any]) -> str:
     material = "|".join(str(config.get(k) or "") for k in ("base_url", "username", "password", "otp_code", "verify_tls"))
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
-
-
-def _cooldown_note(seconds: float) -> str:
-    minutes = max(1, round(seconds / 60))
-    return (
-        f" E-Connect tạm dừng đăng nhập lại khoảng {minutes} phút để NAS không chặn IP; "
-        "lưu lại cấu hình thiết bị để thử ngay."
-    )
 
 
 def _raise_if_auth_cooling_down(cache_key: str, fingerprint: str) -> None:
@@ -112,10 +120,10 @@ def _raise_if_auth_cooling_down(cache_key: str, fingerprint: str) -> None:
     remaining = float(failure.get("retry_at", 0.0)) - time.monotonic()
     if remaining <= 0:
         return
-    raise _offline_error(str(failure.get("message")) + _cooldown_note(remaining))
+    raise _offline_error(_auth_error_message(failure.get("code"), _cooldown_minutes(remaining)))
 
 
-def _record_auth_failure(cache_key: str, fingerprint: str, code: Any, message: str) -> float:
+def _record_auth_failure(cache_key: str, fingerprint: str, code: Any) -> float:
     if isinstance(code, int) and code in _AUTH_ERROR_MESSAGES:
         cooldown = AUTH_FAILURE_COOLDOWN_SECONDS.get(code, DEFAULT_AUTH_FAILURE_COOLDOWN_SECONDS)
     else:
@@ -123,40 +131,31 @@ def _record_auth_failure(cache_key: str, fingerprint: str, code: Any, message: s
     _AUTH_FAILURES[cache_key] = {
         "fingerprint": fingerprint,
         "retry_at": time.monotonic() + cooldown,
-        "message": message,
+        "code": code,
     }
     logger.warning("Synology DSM rejected the login (DSM error %s); pausing retries for %.0fs.", code, cooldown)
     return cooldown
 
 
-def _transport_error_message(exc: BaseException, base_url: str) -> str:
+def _transport_error_message(exc: BaseException, base_url: str) -> _Message:
     parsed = urlsplit(base_url)
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     reason: Any = exc.reason if isinstance(exc, URLError) and not isinstance(exc, HTTPError) else exc
     if isinstance(exc, HTTPError):
-        return f"NAS trả về lỗi HTTP {exc.code}. Kiểm tra địa chỉ và cổng DSM trong cấu hình (HTTPS: 5001, HTTP: 5000)."
+        return _Message("error.http", "The NAS returned HTTP error {status}. Check the DSM address and port in the configuration (HTTPS: 5001, HTTP: 5000).", status=exc.code)
     if isinstance(reason, ssl.SSLCertVerificationError):
-        return (
-            "Chứng chỉ HTTPS của NAS không được tin cậy (thường là chứng chỉ tự ký mặc định của Synology). "
-            "Tắt \"Xác thực TLS/SSL\" trong cấu hình thiết bị, hoặc cài chứng chỉ hợp lệ cho NAS."
-        )
+        return _Message("error.tls_untrusted", MESSAGES_EN["error.tls_untrusted"])
     if isinstance(reason, ssl.SSLError):
-        return (
-            f"Không thiết lập được kết nối HTTPS với NAS ở cổng {port}. "
-            "Kiểm tra địa chỉ DSM: HTTPS dùng cổng 5001, HTTP dùng cổng 5000."
-        )
+        return _Message("error.tls_handshake", MESSAGES_EN["error.tls_handshake"], port=port)
     if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in str(reason).lower():
-        return (
-            f"NAS không phản hồi sau {REQUEST_TIMEOUT_SECONDS} giây. "
-            "Kiểm tra NAS đang bật và cùng mạng với máy chủ E-Connect."
-        )
+        return _Message("error.timeout", MESSAGES_EN["error.timeout"], seconds=REQUEST_TIMEOUT_SECONDS)
     if isinstance(reason, ConnectionRefusedError):
-        return f"NAS từ chối kết nối ở cổng {port}. Kiểm tra cổng DSM trong cấu hình và NAS đang bật."
+        return _Message("error.refused", MESSAGES_EN["error.refused"], port=port)
     if isinstance(reason, socket.gaierror):
-        return "Không tìm thấy địa chỉ NAS. Kiểm tra tên máy hoặc địa chỉ IP DSM trong cấu hình."
+        return _Message("error.dns", MESSAGES_EN["error.dns"])
     if isinstance(reason, OSError) and reason.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EHOSTDOWN):
-        return "Không có đường mạng tới NAS. Kiểm tra NAS đang bật và cùng mạng với máy chủ E-Connect."
-    return f"Không kết nối được tới NAS ({reason})."
+        return _Message("error.unreachable", MESSAGES_EN["error.unreachable"])
+    return _Message("error.connect", MESSAGES_EN["error.connect"], reason=str(reason)[:160])
 
 
 def _resolve_session_dir() -> Path:
@@ -414,18 +413,17 @@ class _DsmClient:
                 cached.pop("device_id", None)
                 cached.pop("sid", None)
                 _save_cached_session(self.cache_key, cached)
-            message = _auth_error_message(code)
-            cooldown = _record_auth_failure(self.cache_key, self.fingerprint, code, message)
-            raise _offline_error(message + _cooldown_note(cooldown))
+            cooldown = _record_auth_failure(self.cache_key, self.fingerprint, code)
+            raise _offline_error(_auth_error_message(code, _cooldown_minutes(cooldown)))
 
         _AUTH_FAILURES.pop(self.cache_key, None)
         data = response.get("data", {})
         if not isinstance(data, dict):
-            raise _offline_error("DSM login did not return valid data.")
+            raise _offline_error(_Message("error.login_invalid", "DSM login did not return valid data."))
 
         sid = data.get("sid")
         if not isinstance(sid, str) or not sid:
-            raise _offline_error("DSM login did not return a session identifier.")
+            raise _offline_error(_Message("error.login_no_sid", "DSM login did not return a session identifier."))
 
         self.sid = sid
 
@@ -543,13 +541,13 @@ class _DsmClient:
         except (HTTPError, URLError, TimeoutError, OSError, ssl.SSLError) as exc:
             raise _offline_error(_transport_error_message(exc, self.base_url)) from exc
         if len(raw) > MAX_RESPONSE_BYTES:
-            raise _offline_error("DSM returned a response that is too large.")
+            raise _offline_error(_Message("error.response_too_large", "DSM returned a response that is too large."))
         try:
             decoded = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise _offline_error("DSM returned an invalid JSON response.") from exc
+            raise _offline_error(_Message("error.invalid_json", "DSM returned an invalid JSON response.")) from exc
         if not isinstance(decoded, dict):
-            raise _offline_error("DSM returned an invalid response object.")
+            raise _offline_error(_Message("error.invalid_object", "DSM returned an invalid response object."))
         return decoded
 
 
@@ -558,11 +556,16 @@ def _success_data(response: dict[str, Any], api_name: str) -> Any:
         return response.get("data", {})
     error = response.get("error")
     code = error.get("code") if isinstance(error, dict) else "unknown"
-    raise _offline_error(f"{api_name} request failed (DSM error {code}).")
+    raise _offline_error(_Message("error.api", "{api} request failed (DSM error {code}).", api=api_name, code=str(code)))
 
 
-def _offline_error(message: str) -> ExtensionRuntimeError:
-    return ExtensionRuntimeError(message, mark_offline=True, connection_failed=True)
+def _offline_error(message: "_Message | str") -> ExtensionRuntimeError:
+    error = ExtensionRuntimeError(str(message), mark_offline=True, connection_failed=True)
+    if isinstance(message, _Message):
+        # Set as attributes (not kwargs) so the package still loads on servers whose SDK predates them.
+        error.message_key = message.key
+        error.message_params = dict(message.params)
+    return error
 
 
 def _extract_storage(data: Any) -> dict[str, Any] | None:

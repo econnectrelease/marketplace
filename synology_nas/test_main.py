@@ -333,7 +333,9 @@ class SynologyNasExtensionTests(unittest.TestCase):
             with self.assertRaises(main.ExtensionRuntimeError):
                 main.probe_state(self.device)
 
-        self.assertIn("Sai tên đăng nhập hoặc mật khẩu", str(raised.exception))
+        self.assertIn("Wrong Synology DSM username or password", str(raised.exception))
+        self.assertEqual(raised.exception.message_key, "error.auth.400")
+        self.assertEqual(raised.exception.message_params, {"minutes": 5})
         self.assertEqual(sum(1 for q in calls if q.get("method") == ["login"]), 2)
 
     def test_revoked_trusted_device_token_is_forgotten_and_fresh_otp_is_sent(self) -> None:
@@ -375,7 +377,8 @@ class SynologyNasExtensionTests(unittest.TestCase):
         with patch.object(main, "urlopen", side_effect=error):
             with self.assertRaises(main.ExtensionRuntimeError) as raised:
                 main.probe_state(self.device)
-        self.assertIn("Xác thực TLS/SSL", str(raised.exception))
+        self.assertIn("Verify TLS/SSL", str(raised.exception))
+        self.assertEqual(raised.exception.message_key, "error.tls_untrusted")
         self.assertTrue(raised.exception.mark_offline)
 
     def test_unreachable_nas_reports_timeout_and_refused_port(self) -> None:
@@ -385,8 +388,10 @@ class SynologyNasExtensionTests(unittest.TestCase):
         with patch.object(main, "urlopen", side_effect=main.URLError(ConnectionRefusedError(61, "refused"))):
             with self.assertRaises(main.ExtensionRuntimeError) as refused:
                 main.probe_state(self.device)
-        self.assertIn("không phản hồi", str(timeout.exception))
-        self.assertIn("cổng 5001", str(refused.exception))
+        self.assertIn("did not respond", str(timeout.exception))
+        self.assertEqual(timeout.exception.message_key, "error.timeout")
+        self.assertIn("port", str(refused.exception))
+        self.assertEqual(refused.exception.message_key, "error.refused")
 
     def test_invalid_totp_is_rejected_before_network_access(self) -> None:
         self.device["config"]["otp_code"] = "not-a-code"
@@ -397,6 +402,24 @@ class SynologyNasExtensionTests(unittest.TestCase):
         self.device["config"]["base_url"] = "nas.local"
         with self.assertRaises(main.ExtensionValidationError):
             main.probe_state(self.device)
+
+
+class SynologyLocaleTests(unittest.TestCase):
+    def test_every_locale_has_the_same_keys_and_placeholders(self):
+        import re
+        from pathlib import Path
+
+        root = Path(__file__).parent
+        en = json.loads((root / "locales" / "en.json").read_text(encoding="utf-8"))
+        vi = json.loads((root / "locales" / "vi.json").read_text(encoding="utf-8"))
+        for section in ("manifest", "messages"):
+            self.assertEqual(set(en[section]), set(vi[section]), section)
+            for key, text in en[section].items():
+                self.assertEqual(set(re.findall(r"{(\w+)}", text)), set(re.findall(r"{(\w+)}", vi[section][key])), key)
+        for code in main._AUTH_ERROR_MESSAGES:
+            self.assertIn(f"error.auth.{code}", en["messages"])
+        for key in main.MESSAGES_EN:
+            self.assertEqual(main.MESSAGES_EN[key], en["messages"][key])
 
 
 if __name__ == "__main__":
