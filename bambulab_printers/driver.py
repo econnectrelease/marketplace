@@ -3,7 +3,8 @@
 # [INPUT]: depends on bambu_mqtt, bambu_ftps, bambu_camera, base64, binascii, gc, os, socket, io, threading, time, urllib.parse, logging, typing (and optional zeroconf)
 # [OUTPUT]: exports BambuDriver, resolve_bambu_status_color, resolve_printer_identity, get_or_create_mqtt_client, get_or_create_camera_adapter, validate_command, execute_command, probe_state, discover_devices, detect_chamber_camera_support, clear_cache, device_updated, device_deleted, ExtensionRuntimeError
 # [POS]: Main hardware orchestration driver for Bambu Lab 3D printers and chamber cameras with cache cleanup, print speed control, zeroconf discovery, and lifecycle hooks;
-#        writes are gated by control_allowed except the chamber light (works without Developer Mode)
+#        writes are gated by control_allowed except the chamber light (works without Developer Mode);
+#        get_print_preview accepts non_blocking/retry so the Model tab can poll download progress
 # [PROTOCOL]: Update this header on change, then check GEMINI.md
 """
 
@@ -1187,6 +1188,9 @@ class BambuDriver:
                         raise ValueError(f"Action '{action}' field '{key}' must be a string.")
                     if ".." in val.replace("\\", "/").split("/"):
                         raise ValueError(f"Path traversal detected in {action} {key} '{val}'.")
+            for bool_key in ("non_blocking", "retry"):
+                if bool_key in command and command[bool_key] is not None and not isinstance(command[bool_key], bool):
+                    raise ValueError(f"Action '{action}' field '{bool_key}' must be a boolean.")
 
         elif action in {"clear_3mf_cache", "clear_cache"}:
             if "scope" in command and command.get("scope") is not None:
@@ -1324,7 +1328,19 @@ class BambuDriver:
             )
             if not str(target_name).strip():
                 return {"status": "ok", "preview": {"real_preview_available": False}}
-            preview = extract_3mf_preview(ip, access_code, str(target_name).strip(), port=port)
+            if command.get("non_blocking"):
+                # Download runs in the background; the caller polls and gets live progress.
+                preview = extract_3mf_preview(
+                    ip,
+                    access_code,
+                    str(target_name).strip(),
+                    port=port,
+                    non_blocking=True,
+                    with_progress=True,
+                    retry=bool(command.get("retry")),
+                )
+            else:
+                preview = extract_3mf_preview(ip, access_code, str(target_name).strip(), port=port)
             return {"status": "ok", "preview": preview}
 
         action_label = action or ("toggle" if is_automation_toggle else "power")

@@ -2,7 +2,7 @@
   "manifest_version": "2.0",
   "extension_id": "bambulab_printers",
   "name": "Bambu Lab 3D Printers",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "author": "Experience Team",
   "contributor": "ryzen30xx",
   "icon": "assets/bambulab.svg",
@@ -10,7 +10,7 @@
     "3d_printer",
     "3rd party"
   ],
-  "description": "Điều khiển, theo dõi tiến độ in và xem camera trực tiếp thời gian thực cho toàn bộ các dòng máy in 3D Bambu Lab (A1, A1 Mini, P1P, P1S, X1C, X1E).",
+  "description": "Control printers, follow print progress and watch the live camera for all Bambu Lab 3D printers (A1, A1 Mini, P1P, P1S, X1C, X1E).",
   "provider": {
     "key": "bambulab",
     "display_name": "Bambu Lab"
@@ -32,8 +32,8 @@
       "schema_id": "bambu_printer",
       "device_type": "sensor",
       "name": "Bambu Lab 3D Printer",
-      "default_name": "Máy in 3D Bambu Lab",
-      "description": "Giám sát tiến độ in, nhiệt độ đầu in và bàn in, điều khiển tạm dừng, tiếp tục, hủy lệnh in và xem camera buồng in trực tiếp.",
+      "default_name": "Bambu Lab 3D Printer",
+      "description": "Monitor print progress, nozzle and bed temperature, pause, resume or cancel prints and watch the chamber camera live.",
       "display": {
         "card_type": "sensor",
         "capabilities": [
@@ -51,37 +51,37 @@
         "metrics": [
           {
             "slot": "value",
-            "label": "Trạng thái",
+            "label": "Status",
             "type": "string",
             "preferred": true
           },
           {
             "slot": "value1",
-            "label": "Tiến độ in",
+            "label": "Print progress",
             "unit": "%",
             "type": "number",
             "preferred": true
           },
           {
             "slot": "value2",
-            "label": "Thời gian còn lại",
-            "unit": "phút",
+            "label": "Time remaining",
+            "unit": "min",
             "type": "number"
           },
           {
             "slot": "value3",
-            "label": "Tên tác vụ in",
+            "label": "Print job",
             "type": "string"
           },
           {
             "slot": "value4",
-            "label": "Nhiệt độ đầu in",
+            "label": "Nozzle temperature",
             "unit": "°C",
             "type": "number"
           },
           {
             "slot": "value5",
-            "label": "Nhiệt độ bàn in",
+            "label": "Bed temperature",
             "unit": "°C",
             "type": "number"
           }
@@ -91,19 +91,26 @@
         "fields": [
           {
             "key": "ip_address",
-            "label": "Địa chỉ IP máy in",
+            "label": "Printer IP address",
             "type": "string",
             "required": true
           },
           {
             "key": "access_code",
-            "label": "Mã truy cập LAN (Access Code)",
+            "label": "LAN access code",
             "type": "password",
             "required": false,
-            "description": "LAN Access Code shown on the printer Network screen (required for LAN MQTTS/FTPS/Camera connection)"
+            "description": "The LAN Access Code shown on the printer's Network screen (needed for LAN MQTTS, FTPS and camera)."
           }
         ]
       }
     }
-  ]
+  ],
+  "i18n": {
+    "default_locale": "en",
+    "locales": {
+      "en": "locales/en.json",
+      "vi": "locales/vi.json"
+    }
+  }
 }

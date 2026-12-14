@@ -2,7 +2,7 @@
 """
 # [INPUT]: depends on collections.OrderedDict, ftplib, ssl, socket, io, os, gc, zipfile, json, base64, re, math, threading, time, typing, logging
 # [OUTPUT]: exports ImplicitFTP_TLS, stream_3mf_to_printer, list_sd_files, extract_3mf_preview, clear_3mf_preview_cache, get_3mf_preview_cache_stats, has_cached_3mf_preview, _3MF_PREVIEW_CACHE, simplify_points, chain_segments, MAX_CHAIN_SEGMENTS, MAX_MODEL_PREVIEW_POINTS
-# [POS]: FTPS client module with bounded LRU Zero-Disk Cache, TLS Session Reuse, non-blocking background preview extraction, CPU/RAM-bounded G-code parsing, and in-memory 3MF parsing for Bambu Lab SD card transfer
+# [POS]: FTPS client module with bounded LRU Zero-Disk Cache, TLS Session Reuse, non-blocking background preview extraction with download progress (connecting/downloading/parsing, bytes, speed) and failure reasons (not_found/too_large/timeout/connection/invalid) for the Model tab, CPU/RAM-bounded G-code parsing, and in-memory 3MF parsing for Bambu Lab SD card transfer
 # [PROTOCOL]: Update this header on change, then check GEMINI.md
 """
 
@@ -40,6 +40,11 @@ _3MF_PREVIEW_LOCK = threading.Lock()
 _PENDING_DOWNLOADS: set[str] = set()
 _FAILED_ATTEMPTS: dict[str, float] = {}
 _RETRY_INTERVAL = 15.0
+# Live progress of in-flight downloads, keyed like the cache (f"{ip}:{base_name}"), and the
+# reason of the last failed attempt so the UI can say why no model appears.
+_DOWNLOAD_PROGRESS: dict[str, dict[str, Any]] = {}
+_FAILED_REASONS: dict[str, str] = {}
+DEFAULT_3MF_DOWNLOAD_DEADLINE_SECONDS = 120
 
 
 class _DownloadSizeLimitExceeded(RuntimeError):
@@ -76,6 +81,43 @@ def _get_cache_max_items() -> int:
 
 def _get_cache_max_bytes() -> int:
     return _get_env_int("BAMBU_3MF_CACHE_MAX_BYTES", DEFAULT_3MF_CACHE_MAX_BYTES, minimum=0)
+
+
+def _get_download_deadline_seconds() -> int:
+    """Overall wall-clock budget for one .3mf download (socket timeouts stay short)."""
+    return _get_env_int("BAMBU_3MF_DOWNLOAD_DEADLINE_SECONDS", DEFAULT_3MF_DOWNLOAD_DEADLINE_SECONDS, minimum=1)
+
+
+def _set_progress(progress_key: str | None, **fields: Any) -> None:
+    if not progress_key:
+        return
+    with _3MF_PREVIEW_LOCK:
+        entry = _DOWNLOAD_PROGRESS.setdefault(
+            progress_key,
+            {"phase": "connecting", "downloaded_bytes": 0, "total_bytes": None, "started_at": time.time()},
+        )
+        entry.update(fields)
+
+
+def _progress_snapshot_locked(canonical_key: str) -> dict[str, Any]:
+    entry = _DOWNLOAD_PROGRESS.get(canonical_key)
+    if not entry:
+        return {"phase": "connecting", "downloaded_bytes": 0, "total_bytes": None, "percent": None}
+    downloaded = int(entry.get("downloaded_bytes") or 0)
+    total = entry.get("total_bytes")
+    percent: float | None = None
+    if isinstance(total, int) and total > 0:
+        percent = round(min(100.0, downloaded * 100.0 / total), 1)
+    started_at = float(entry.get("started_at") or time.time())
+    elapsed = max(0.0, time.time() - started_at)
+    return {
+        "phase": entry.get("phase") or "connecting",
+        "downloaded_bytes": downloaded,
+        "total_bytes": total if isinstance(total, int) and total > 0 else None,
+        "percent": percent,
+        "elapsed_seconds": round(elapsed, 1),
+        "bytes_per_second": int(downloaded / elapsed) if elapsed >= 0.5 and downloaded > 0 else None,
+    }
 
 
 def _get_max_download_bytes() -> int:
@@ -231,8 +273,10 @@ def clear_3mf_preview_cache(
             _3MF_PREVIEW_CACHE.clear()
             _3MF_CACHE_BYTES.clear()
             _PENDING_DOWNLOADS.clear()
+            _DOWNLOAD_PROGRESS.clear()
             if clear_failed:
                 _FAILED_ATTEMPTS.clear()
+                _FAILED_REASONS.clear()
             remaining_entries = 0
             remaining_bytes = 0
         else:
@@ -245,9 +289,11 @@ def clear_3mf_preview_cache(
 
             for k in [p for p in list(_PENDING_DOWNLOADS) if _matches(p)]:
                 _PENDING_DOWNLOADS.discard(k)
+                _DOWNLOAD_PROGRESS.pop(k, None)
             if clear_failed:
                 for k in [f for f in list(_FAILED_ATTEMPTS.keys()) if _matches(f)]:
                     _FAILED_ATTEMPTS.pop(k, None)
+                    _FAILED_REASONS.pop(k, None)
 
             remaining_bytes = _sync_cache_bytes_locked()
             remaining_entries = len(_3MF_PREVIEW_CACHE)
@@ -1097,13 +1143,27 @@ def _fetch_and_parse_3mf(
     safe_name: str,
     port: int | None = None,
     timeout: float = 8.0,
+    progress_key: str | None = None,
+    deadline_seconds: float | None = None,
 ) -> dict[str, Any] | None:
     """Download .3mf archive from printer SD card to an in-memory buffer and parse preview data.
 
     Architecture constraint: Zero-Disk Cache.
     All transfers and extractions operate strictly within memory buffers (io.BytesIO).
+
+    ``timeout`` bounds each socket operation; ``deadline_seconds`` (default: the same as
+    ``timeout``) bounds the whole transfer. With ``progress_key`` the phase, byte counts and
+    failure reason are published in _DOWNLOAD_PROGRESS / _FAILED_REASONS.
     """
-    deadline = time.monotonic() + max(0.5, float(timeout))
+    budget = float(deadline_seconds) if deadline_seconds is not None else float(timeout)
+    deadline = time.monotonic() + max(0.5, budget)
+
+    def _fail(reason: str) -> None:
+        if progress_key:
+            with _3MF_PREVIEW_LOCK:
+                _FAILED_REASONS[progress_key] = reason
+
+    _set_progress(progress_key, phase="connecting")
     ftps_port = port if port is not None else int(os.getenv("BAMBU_FTPS_PORT", "990"))
     max_download_bytes = _get_max_download_bytes()
     ftps = ImplicitFTP_TLS(timeout=timeout)
@@ -1127,6 +1187,21 @@ def _fetch_and_parse_3mf(
                 buf.seek(0)
                 buf.truncate(0)
                 downloaded = 0
+                total_bytes: int | None = None
+                try:
+                    raw_size = ftps.size(candidate)
+                    if isinstance(raw_size, int) and raw_size > 0:
+                        total_bytes = raw_size
+                except Exception:
+                    total_bytes = None
+                if total_bytes is not None and max_download_bytes > 0 and total_bytes > max_download_bytes:
+                    logger.warning(
+                        "Skipping .3mf preview from %s (%s): %d bytes exceeds limit %d",
+                        ip, candidate, total_bytes, max_download_bytes,
+                    )
+                    _fail("too_large")
+                    return None
+                _set_progress(progress_key, phase="downloading", downloaded_bytes=0, total_bytes=total_bytes)
 
                 def _write_chunk(chunk: bytes) -> None:
                     nonlocal downloaded
@@ -1135,6 +1210,11 @@ def _fetch_and_parse_3mf(
                             f"3MF archive '{safe_name}' download exceeded {timeout:.1f}s deadline"
                         )
                     downloaded += len(chunk)
+                    if progress_key:
+                        with _3MF_PREVIEW_LOCK:
+                            entry = _DOWNLOAD_PROGRESS.get(progress_key)
+                            if entry is not None:
+                                entry["downloaded_bytes"] = downloaded
                     if max_download_bytes > 0 and downloaded > max_download_bytes:
                         raise _DownloadSizeLimitExceeded(
                             f"3MF archive '{safe_name}' exceeds max download limit ({max_download_bytes} bytes)"
@@ -1149,6 +1229,7 @@ def _fetch_and_parse_3mf(
                         break
                 except (_DownloadSizeLimitExceeded, _TransferDeadlineExceeded) as abort_err:
                     logger.warning("Aborting .3mf download from %s (%s): %s", ip, candidate, abort_err)
+                    _fail("too_large" if isinstance(abort_err, _DownloadSizeLimitExceeded) else "timeout")
                     try:
                         ftps.abort()
                     except Exception:
@@ -1160,10 +1241,12 @@ def _fetch_and_parse_3mf(
                 except Exception as retr_err:
                     logger.debug("Candidate %s not found on printer %s: %s", candidate, ip, retr_err)
                     if time.monotonic() >= deadline:
+                        _fail("timeout")
                         return None
                     continue
         except Exception as exc:
             logger.warning("FTPS connection error fetching preview from printer %s: %s", ip, exc)
+            _fail("timeout" if isinstance(exc, (TimeoutError, socket.timeout)) else "connection")
             return None
         finally:
             try:
@@ -1176,7 +1259,9 @@ def _fetch_and_parse_3mf(
 
         if not download_success or buf.tell() == 0:
             logger.info("3MF file for '%s' not found on printer %s", safe_name, ip)
+            _fail("timeout" if time.monotonic() >= deadline else "not_found")
             return None
+        _set_progress(progress_key, phase="parsing", downloaded_bytes=buf.tell())
 
         # Parse archive in-memory
         buf.seek(0)
@@ -1279,6 +1364,7 @@ def _fetch_and_parse_3mf(
                 }
         except Exception as zip_err:
             logger.warning("Corrupted or invalid 3MF archive from printer %s: %s", ip, zip_err)
+            _fail("invalid")
             return None
     finally:
         try:
@@ -1299,6 +1385,7 @@ def _bg_worker(
     candidate_paths: list[str],
     port: int | None,
     timeout: float,
+    deadline_seconds: float | None = None,
 ) -> None:
     """Daemon thread worker performing zero-disk FTPS download and in-memory 3MF parsing."""
     del cleaned_input
@@ -1312,20 +1399,26 @@ def _bg_worker(
             safe_name=safe_name,
             port=port,
             timeout=timeout,
+            progress_key=canonical_key,
+            deadline_seconds=deadline_seconds,
         )
         with _3MF_PREVIEW_LOCK:
             if data is not None and data.get("real_preview_available"):
                 evicted = _cache_store_locked(ip, base_name, data)
                 _FAILED_ATTEMPTS.pop(canonical_key, None)
+                _FAILED_REASONS.pop(canonical_key, None)
             else:
                 _FAILED_ATTEMPTS[canonical_key] = time.monotonic()
+                _FAILED_REASONS.setdefault(canonical_key, "not_found")
     except Exception as exc:
         logger.warning("Background 3MF fetch worker error on %s: %s", ip, exc)
         with _3MF_PREVIEW_LOCK:
             _FAILED_ATTEMPTS[canonical_key] = time.monotonic()
+            _FAILED_REASONS.setdefault(canonical_key, "connection")
     finally:
         with _3MF_PREVIEW_LOCK:
             _PENDING_DOWNLOADS.discard(canonical_key)
+            _DOWNLOAD_PROGRESS.pop(canonical_key, None)
         if evicted > 0:
             gc.collect()
 
@@ -1337,6 +1430,8 @@ def extract_3mf_preview(
     port: int | None = None,
     timeout: float = 8.0,
     non_blocking: bool = False,
+    with_progress: bool = False,
+    retry: bool = False,
 ) -> dict[str, Any]:
     """Extract slicer preview images, real G-code layers, bbox, and layer count from a .3mf file on SD card.
 
@@ -1353,6 +1448,12 @@ def extract_3mf_preview(
         non_blocking: If True, returns immediately. On cache miss, spawns a background daemon thread
             _bg_worker to download and parse the .3mf, returning {"real_preview_available": False, "loading": True}.
             On cache hit, returns the parsed preview dict in <1ms.
+        with_progress: Only with non_blocking. While loading, adds "progress" (phase, downloaded_bytes,
+            total_bytes, percent, elapsed_seconds, bytes_per_second); after a failed attempt adds
+            "error" ("not_found" | "too_large" | "timeout" | "connection" | "invalid") and
+            "retry_in_seconds".
+        retry: Start a new download at once even if the last attempt failed less than
+            _RETRY_INTERVAL ago (an explicit user retry).
     """
     cleaned_input = str(filename_or_subtask or "").strip()
     if not cleaned_input or not ip:
@@ -1373,23 +1474,41 @@ def extract_3mf_preview(
 
         if non_blocking:
             if canonical_key in _PENDING_DOWNLOADS:
-                return {"real_preview_available": False, "loading": True}
+                loading: dict[str, Any] = {"real_preview_available": False, "loading": True}
+                if with_progress:
+                    loading["progress"] = _progress_snapshot_locked(canonical_key)
+                return loading
 
             now = time.monotonic()
             fail_time = _FAILED_ATTEMPTS.get(canonical_key)
-            if fail_time is not None and (now - fail_time) < _RETRY_INTERVAL:
-                return {"real_preview_available": False}
+            if fail_time is not None and (now - fail_time) < _RETRY_INTERVAL and not retry:
+                failed: dict[str, Any] = {"real_preview_available": False}
+                if with_progress:
+                    failed["error"] = _FAILED_REASONS.get(canonical_key, "not_found")
+                    failed["retry_in_seconds"] = max(1, int(math.ceil(_RETRY_INTERVAL - (now - fail_time))))
+                return failed
 
             _PENDING_DOWNLOADS.add(canonical_key)
+            _FAILED_REASONS.pop(canonical_key, None)
+            _DOWNLOAD_PROGRESS[canonical_key] = {
+                "phase": "connecting",
+                "downloaded_bytes": 0,
+                "total_bytes": None,
+                "started_at": time.time(),
+            }
 
             worker = threading.Thread(
                 target=_bg_worker,
                 args=(ip, access_code, cleaned_input, base_name, safe_name, candidate_paths, port, timeout),
+                kwargs={"deadline_seconds": float(_get_download_deadline_seconds())},
                 name=f"bambu-3mf-bg-{cleaned_input[:16]}",
                 daemon=True,
             )
             worker.start()
-            return {"real_preview_available": False, "loading": True}
+            started: dict[str, Any] = {"real_preview_available": False, "loading": True}
+            if with_progress:
+                started["progress"] = _progress_snapshot_locked(canonical_key)
+            return started
 
     # Synchronous path (non_blocking=False)
     data = _fetch_and_parse_3mf(
