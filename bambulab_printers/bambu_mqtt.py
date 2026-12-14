@@ -121,6 +121,7 @@ PRINT_SPEED_NAME_TO_LEVEL: dict[str, int] = {
 HMS_CODE_DESCRIPTIONS: dict[str, str] = {
     "0500-0500-0001-0007": "MQTT command verification failed: Developer Mode or LAN Only Mode is required on the printer.",
     "0500-0500-0001-0001": "Access Control System (ACS) denied remote command execution.",
+    "0500-0500-0001-0031": "Studio/Suite is not compatible with this device (firmware flags a LAN client it does not recognise; usually transient and harmless). Update Bambu Studio/Suite if it is open.",
     "0500-0300-0001-0001": "SD card read/write error or storage fault.",
     "0700-0100-0002-0001": "Filament runout detected: please load new filament.",
     "0700-0100-0002-0002": "Filament runout or broken filament detected in extruder path.",
