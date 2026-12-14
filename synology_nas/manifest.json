@@ -2,7 +2,7 @@
   "manifest_version": "1.0",
   "extension_id": "synology_nas",
   "name": "Synology NAS Monitor",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "author": "E-Connect Team",
   "contributor": "ryzen30xx",
   "icon": "storage",

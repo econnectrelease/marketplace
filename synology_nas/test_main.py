@@ -297,6 +297,97 @@ class SynologyNasExtensionTests(unittest.TestCase):
         self.assertTrue(raised.exception.mark_offline)
         self.assertNotIn("123456", str(raised.exception))
 
+    def _auth_rejecting_urlopen(self, code: int, calls: list[dict[str, list[str]]]):
+        def fake_urlopen(request: object, **_: object) -> _Response:
+            query = parse_qs(request.data.decode("utf-8"))
+            calls.append(query)
+            if query["api"] == [main.API_INFO]:
+                return _Response({"success": True, "data": {}})
+            return _Response({"success": False, "error": {"code": code}})
+        return fake_urlopen
+
+    def test_blocked_ip_reports_auto_block_and_pauses_login_attempts(self) -> None:
+        calls: list[dict[str, list[str]]] = []
+        with patch.object(main, "urlopen", side_effect=self._auth_rejecting_urlopen(407, calls)):
+            with self.assertRaises(main.ExtensionRuntimeError) as first:
+                main.probe_state(self.device)
+            logins_after_first = sum(1 for q in calls if q.get("method") == ["login"])
+            for _ in range(5):
+                with self.assertRaises(main.ExtensionRuntimeError) as again:
+                    main.probe_state(self.device)
+
+        self.assertIn("Auto Block", str(first.exception))
+        self.assertIn("Block List", str(first.exception))
+        self.assertNotIn("407", str(first.exception))
+        self.assertTrue(first.exception.mark_offline)
+        self.assertIn("Auto Block", str(again.exception))
+        self.assertEqual(logins_after_first, 1)
+        self.assertEqual(sum(1 for q in calls if q.get("method") == ["login"]), 1)
+
+    def test_changed_config_retries_login_immediately_after_rejection(self) -> None:
+        calls: list[dict[str, list[str]]] = []
+        with patch.object(main, "urlopen", side_effect=self._auth_rejecting_urlopen(400, calls)):
+            with self.assertRaises(main.ExtensionRuntimeError) as raised:
+                main.probe_state(self.device)
+            self.device["config"]["password"] = "another-fake-password"
+            with self.assertRaises(main.ExtensionRuntimeError):
+                main.probe_state(self.device)
+
+        self.assertIn("Sai tên đăng nhập hoặc mật khẩu", str(raised.exception))
+        self.assertEqual(sum(1 for q in calls if q.get("method") == ["login"]), 2)
+
+    def test_revoked_trusted_device_token_is_forgotten_and_fresh_otp_is_sent(self) -> None:
+        main._save_cached_session(
+            main._DsmClient(main._get_config(self.device)).cache_key,
+            {"device_id": "revoked-token", "cached_at": 1.0},
+        )
+        calls: list[dict[str, list[str]]] = []
+        with patch.object(main, "urlopen", side_effect=self._auth_rejecting_urlopen(403, calls)):
+            with self.assertRaises(main.ExtensionRuntimeError) as raised:
+                main.probe_state(self.device)
+        self.assertIn("OTP", str(raised.exception))
+        self.assertEqual(calls[-1]["device_id"], ["revoked-token"])
+
+        self.device["config"]["otp_code"] = "654321"
+        sent: list[dict[str, list[str]]] = []
+
+        def accept_otp(request: object, **_: object) -> _Response:
+            query = parse_qs(request.data.decode("utf-8"))
+            api = query["api"][0]
+            if api == main.API_INFO:
+                return _Response({"success": True, "data": {}})
+            if api == main.AUTH_API:
+                sent.append(query)
+                return _Response({"success": True, "data": {"sid": "sid-2", "device_id": "new-token"}})
+            if api == main.STORAGE_API:
+                return _Response({"success": True, "data": {"volumes": [{"size": {"total": "20", "used": "10"}}]}})
+            return _Response({"success": True, "data": {}})
+
+        with patch.object(main, "urlopen", side_effect=accept_otp):
+            result = main.probe_state(self.device)
+
+        self.assertEqual(result["conn_status"], "online")
+        self.assertEqual(sent[0]["otp_code"], ["654321"])
+        self.assertNotIn("device_id", sent[0])
+
+    def test_untrusted_certificate_explains_the_tls_setting(self) -> None:
+        error = main.URLError(main.ssl.SSLCertVerificationError(1, "certificate verify failed"))
+        with patch.object(main, "urlopen", side_effect=error):
+            with self.assertRaises(main.ExtensionRuntimeError) as raised:
+                main.probe_state(self.device)
+        self.assertIn("Xác thực TLS/SSL", str(raised.exception))
+        self.assertTrue(raised.exception.mark_offline)
+
+    def test_unreachable_nas_reports_timeout_and_refused_port(self) -> None:
+        with patch.object(main, "urlopen", side_effect=main.URLError(TimeoutError("timed out"))):
+            with self.assertRaises(main.ExtensionRuntimeError) as timeout:
+                main.probe_state(self.device)
+        with patch.object(main, "urlopen", side_effect=main.URLError(ConnectionRefusedError(61, "refused"))):
+            with self.assertRaises(main.ExtensionRuntimeError) as refused:
+                main.probe_state(self.device)
+        self.assertIn("không phản hồi", str(timeout.exception))
+        self.assertIn("cổng 5001", str(refused.exception))
+
     def test_invalid_totp_is_rejected_before_network_access(self) -> None:
         self.device["config"]["otp_code"] = "not-a-code"
         with self.assertRaises(main.ExtensionValidationError):

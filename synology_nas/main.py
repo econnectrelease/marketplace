@@ -6,8 +6,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import errno
 import os
 from pathlib import Path
+import socket
 import ssl
 import tempfile
 import time
@@ -47,8 +49,114 @@ SYSTEM_API = "SYNO.Core.System"
 REQUEST_TIMEOUT_SECONDS = 8
 MAX_RESPONSE_BYTES = 1024 * 1024
 
+DEVICE_NAME = "E-Connect Smart Home Hub"
+
 # Process-level memory cache for active sessions across polling loops
 _MEMORY_SESSION_CACHE: dict[str, dict[str, Any]] = {}
+
+# After DSM rejects a login, the server keeps polling every few seconds. Re-sending the
+# same credentials that often is exactly what trips DSM Auto Block (error 407), so a
+# rejected login pauses further attempts until the cooldown ends or the config changes.
+AUTH_FAILURE_COOLDOWN_SECONDS: dict[int, float] = {407: 600.0}
+DEFAULT_AUTH_FAILURE_COOLDOWN_SECONDS = 300.0
+UNKNOWN_AUTH_FAILURE_COOLDOWN_SECONDS = 60.0
+_AUTH_FAILURES: dict[str, dict[str, Any]] = {}
+
+_AUTH_ERROR_MESSAGES: dict[int, str] = {
+    400: "Sai tên đăng nhập hoặc mật khẩu Synology DSM. Kiểm tra lại tài khoản trong cấu hình thiết bị.",
+    401: "Tài khoản DSM này đã bị vô hiệu hóa trên NAS. Bật lại tài khoản trong DSM hoặc dùng tài khoản khác.",
+    402: "Tài khoản DSM này không được phép đăng nhập. Cấp quyền truy cập DSM cho tài khoản hoặc dùng tài khoản quản trị.",
+    403: (
+        "Tài khoản NAS đang bật xác thực 2 bước (2FA) và NAS không còn tin cậy E-Connect. "
+        "Nhập mã OTP 6 số hiện tại vào cấu hình thiết bị để liên kết lại."
+    ),
+    404: "Mã OTP không đúng hoặc đã hết hạn. Nhập mã OTP mới từ ứng dụng xác thực rồi lưu lại cấu hình.",
+    406: (
+        "NAS bắt buộc tài khoản này phải bật xác thực 2 bước. "
+        "Bật 2FA cho tài khoản trong DSM rồi nhập mã OTP vào cấu hình thiết bị."
+    ),
+    407: (
+        "NAS đang chặn địa chỉ IP của E-Connect (DSM Auto Block) vì đăng nhập sai nhiều lần. "
+        "Vào DSM > Control Panel > Security > Protection > Auto Block > Allow/Block List, "
+        "xóa IP của máy chủ E-Connect khỏi Block List và thêm nó vào Allow List."
+    ),
+    408: "Mật khẩu tài khoản DSM đã hết hạn và không thể tự đổi. Đặt lại mật khẩu trong DSM rồi cập nhật cấu hình.",
+    409: "Mật khẩu tài khoản DSM đã hết hạn. Đăng nhập DSM để đổi mật khẩu rồi cập nhật cấu hình thiết bị.",
+    410: "DSM yêu cầu đổi mật khẩu cho tài khoản này. Đăng nhập DSM để đổi mật khẩu rồi cập nhật cấu hình thiết bị.",
+}
+
+
+def _auth_error_message(code: Any) -> str:
+    if isinstance(code, int) and code in _AUTH_ERROR_MESSAGES:
+        return _AUTH_ERROR_MESSAGES[code]
+    return f"NAS từ chối đăng nhập (mã lỗi DSM {code})."
+
+
+def _secret_fingerprint(config: dict[str, Any]) -> str:
+    material = "|".join(str(config.get(k) or "") for k in ("base_url", "username", "password", "otp_code", "verify_tls"))
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _cooldown_note(seconds: float) -> str:
+    minutes = max(1, round(seconds / 60))
+    return (
+        f" E-Connect tạm dừng đăng nhập lại khoảng {minutes} phút để NAS không chặn IP; "
+        "lưu lại cấu hình thiết bị để thử ngay."
+    )
+
+
+def _raise_if_auth_cooling_down(cache_key: str, fingerprint: str) -> None:
+    failure = _AUTH_FAILURES.get(cache_key)
+    if not failure or failure.get("fingerprint") != fingerprint:
+        return
+    remaining = float(failure.get("retry_at", 0.0)) - time.monotonic()
+    if remaining <= 0:
+        return
+    raise _offline_error(str(failure.get("message")) + _cooldown_note(remaining))
+
+
+def _record_auth_failure(cache_key: str, fingerprint: str, code: Any, message: str) -> float:
+    if isinstance(code, int) and code in _AUTH_ERROR_MESSAGES:
+        cooldown = AUTH_FAILURE_COOLDOWN_SECONDS.get(code, DEFAULT_AUTH_FAILURE_COOLDOWN_SECONDS)
+    else:
+        cooldown = UNKNOWN_AUTH_FAILURE_COOLDOWN_SECONDS
+    _AUTH_FAILURES[cache_key] = {
+        "fingerprint": fingerprint,
+        "retry_at": time.monotonic() + cooldown,
+        "message": message,
+    }
+    logger.warning("Synology DSM rejected the login (DSM error %s); pausing retries for %.0fs.", code, cooldown)
+    return cooldown
+
+
+def _transport_error_message(exc: BaseException, base_url: str) -> str:
+    parsed = urlsplit(base_url)
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    reason: Any = exc.reason if isinstance(exc, URLError) and not isinstance(exc, HTTPError) else exc
+    if isinstance(exc, HTTPError):
+        return f"NAS trả về lỗi HTTP {exc.code}. Kiểm tra địa chỉ và cổng DSM trong cấu hình (HTTPS: 5001, HTTP: 5000)."
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return (
+            "Chứng chỉ HTTPS của NAS không được tin cậy (thường là chứng chỉ tự ký mặc định của Synology). "
+            "Tắt \"Xác thực TLS/SSL\" trong cấu hình thiết bị, hoặc cài chứng chỉ hợp lệ cho NAS."
+        )
+    if isinstance(reason, ssl.SSLError):
+        return (
+            f"Không thiết lập được kết nối HTTPS với NAS ở cổng {port}. "
+            "Kiểm tra địa chỉ DSM: HTTPS dùng cổng 5001, HTTP dùng cổng 5000."
+        )
+    if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in str(reason).lower():
+        return (
+            f"NAS không phản hồi sau {REQUEST_TIMEOUT_SECONDS} giây. "
+            "Kiểm tra NAS đang bật và cùng mạng với máy chủ E-Connect."
+        )
+    if isinstance(reason, ConnectionRefusedError):
+        return f"NAS từ chối kết nối ở cổng {port}. Kiểm tra cổng DSM trong cấu hình và NAS đang bật."
+    if isinstance(reason, socket.gaierror):
+        return "Không tìm thấy địa chỉ NAS. Kiểm tra tên máy hoặc địa chỉ IP DSM trong cấu hình."
+    if isinstance(reason, OSError) and reason.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EHOSTDOWN):
+        return "Không có đường mạng tới NAS. Kiểm tra NAS đang bật và cùng mạng với máy chủ E-Connect."
+    return f"Không kết nối được tới NAS ({reason})."
 
 
 def _resolve_session_dir() -> Path:
@@ -114,6 +222,7 @@ def _clear_cached_sid(cache_key: str) -> None:
 def _clear_all_sessions() -> None:
     """Reset all sessions in memory and on disk (used in tests and reset)."""
     _MEMORY_SESSION_CACHE.clear()
+    _AUTH_FAILURES.clear()
     session_dir = _resolve_session_dir()
     if session_dir.exists():
         for f in session_dir.glob("synology_*.json*"):
@@ -250,6 +359,7 @@ class _DsmClient:
         self.verify_tls = config["verify_tls"]
 
         self.cache_key = hashlib.sha256(f"{self.base_url}|{self.username}".encode("utf-8")).hexdigest()[:16]
+        self.fingerprint = _secret_fingerprint(config)
         cached = _get_cached_session(self.cache_key)
         self.sid: str | None = cached.get("sid")
         self.device_id: str | None = cached.get("device_id")
@@ -268,6 +378,7 @@ class _DsmClient:
             self.login()
 
     def login(self) -> None:
+        _raise_if_auth_cooling_down(self.cache_key, self.fingerprint)
         self._ensure_api_paths()
         login_params: dict[str, Any] = {
             "api": AUTH_API,
@@ -280,13 +391,14 @@ class _DsmClient:
             "enable_device_token": "yes",
         }
 
-        # If we previously established 2FA trust with this DSM, provide device_id to bypass OTP prompt
-        if self.device_id:
-            login_params["device_id"] = self.device_id
-            login_params["device_name"] = "E-Connect Smart Home Hub"
-        elif self.otp_code:
+        # A fresh OTP typed by the user wins over the stored trusted-device token,
+        # because that token may have been revoked on the NAS.
+        if self.otp_code:
             login_params["otp_code"] = self.otp_code
-            login_params["device_name"] = "E-Connect Smart Home Hub"
+            login_params["device_name"] = DEVICE_NAME
+        elif self.device_id:
+            login_params["device_id"] = self.device_id
+            login_params["device_name"] = DEVICE_NAME
 
         path = self.api_paths.get(AUTH_API, "/webapi/entry.cgi")
         response = self._request(path, login_params)
@@ -294,40 +406,19 @@ class _DsmClient:
         if response.get("success") is not True:
             error = response.get("error") if isinstance(response.get("error"), dict) else {}
             code = error.get("code")
+            if code == 403 and self.device_id and not self.otp_code:
+                # DSM no longer accepts the stored trusted-device token: forget it so the
+                # next OTP the user enters is actually sent.
+                self.device_id = None
+                cached = _get_cached_session(self.cache_key)
+                cached.pop("device_id", None)
+                cached.pop("sid", None)
+                _save_cached_session(self.cache_key, cached)
+            message = _auth_error_message(code)
+            cooldown = _record_auth_failure(self.cache_key, self.fingerprint, code, message)
+            raise _offline_error(message + _cooldown_note(cooldown))
 
-            if code in (403, 404) and not self.otp_code and not self.device_id:
-                raise ExtensionRuntimeError(
-                    "Tài khoản Synology NAS đang bật bảo mật 2 bước (2FA OTP). Vui lòng nhập mã OTP 6 số hiện tại trong cấu hình để liên kết thiết bị.",
-                    mark_offline=True,
-                    connection_failed=True,
-                )
-            elif code in (404, 406):
-                raise ExtensionRuntimeError(
-                    "Mã xác thực 2 bước (2FA OTP) không chính xác hoặc đã hết hạn (DSM error 404/406). Vui lòng kiểm tra lại mã trên ứng dụng xác thực.",
-                    mark_offline=True,
-                    connection_failed=True,
-                )
-            elif code == 400:
-                raise ExtensionRuntimeError(
-                    "Tài khoản hoặc mật khẩu Synology DSM không chính xác (DSM error 400).",
-                    mark_offline=True,
-                    connection_failed=True,
-                )
-            elif code == 401:
-                raise ExtensionRuntimeError(
-                    "Tài khoản Synology DSM đã bị vô hiệu hóa (DSM error 401).",
-                    mark_offline=True,
-                    connection_failed=True,
-                )
-            elif code == 402:
-                raise ExtensionRuntimeError(
-                    "Tài khoản Synology DSM bị từ chối quyền truy cập (DSM error 402).",
-                    mark_offline=True,
-                    connection_failed=True,
-                )
-            else:
-                raise _offline_error(f"DSM login request failed (DSM error {code}).")
-
+        _AUTH_FAILURES.pop(self.cache_key, None)
         data = response.get("data", {})
         if not isinstance(data, dict):
             raise _offline_error("DSM login did not return valid data.")
@@ -450,7 +541,7 @@ class _DsmClient:
             with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS, context=context) as response:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
         except (HTTPError, URLError, TimeoutError, OSError, ssl.SSLError) as exc:
-            raise _offline_error("Could not connect to Synology DSM.") from exc
+            raise _offline_error(_transport_error_message(exc, self.base_url)) from exc
         if len(raw) > MAX_RESPONSE_BYTES:
             raise _offline_error("DSM returned a response that is too large.")
         try:
