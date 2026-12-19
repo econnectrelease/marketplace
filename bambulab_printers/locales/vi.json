@@ -17,6 +17,17 @@
     "device_schemas.bambu_printer.fields.access_code.description": "Mã Access Code LAN hiển thị ở màn hình Network của máy in (cần cho kết nối MQTTS, FTPS và camera qua LAN)."
   },
   "messages": {
+    "howTo.step1": "Mở Cài đặt trên màn hình máy in",
+    "howTo.step2": "Chọn mục Mạng (WLAN / Network) hoặc LAN Only Mode",
+    "howTo.step3": "Bật 'Chế độ nhà phát triển' (Developer Mode), xác nhận cảnh báo bảo mật",
+    "howTo.step4": "Tắt nguồn máy in, chờ 5 giây rồi bật lại để áp dụng",
+    "howTo.step5": "Sau khi bật, bấm Kiểm tra lại",
+    "printer.connectionRefused": "Máy in từ chối kết nối điều khiển — thử khởi động lại máy in hoặc kiểm tra LAN Only",
+    "printer.speed.1": "Êm",
+    "printer.speed.2": "Tiêu chuẩn",
+    "printer.speed.3": "Thể thao",
+    "printer.speed.4": "Tốc độ cao",
+    "filament.title": "AMS",
     "hms.0500-0500-0001-0007": "Xác thực lệnh MQTT thất bại: cần bật Developer Mode hoặc LAN Only Mode trên máy in.",
     "hms.0500-0500-0001-0001": "Hệ thống kiểm soát truy cập (ACS) từ chối thực thi lệnh từ xa.",
     "hms.0500-0500-0001-0031": "Studio/Suite không tương thích với thiết bị (firmware báo một client LAN mà nó không nhận ra; thường chỉ thoáng qua và vô hại). Cập nhật Bambu Studio/Suite nếu đang mở.",
@@ -53,6 +64,12 @@
     "hms.group.hardware": "Cảnh báo chuyển động, nhiệt hoặc phần cứng máy in.",
     "hms.group.system": "Cảnh báo hệ thống, bộ nhớ hoặc xác thực lệnh.",
     "hms.group.lidar": "Cảnh báo micro-lidar, camera hoặc hiệu chuẩn.",
-    "hms.group.unknown": "Cảnh báo HMS không xác định."
+    "hms.group.unknown": "Cảnh báo HMS không xác định.",
+    "notify.print.finish.title": "Đã in xong",
+    "notify.print.finish.message": "{printer} đã in xong \"{job}\".",
+    "notify.print.failed.title": "In thất bại",
+    "notify.print.failed.message": "{printer} đã dừng in \"{job}\" ở {progress}% do gặp lỗi. Kiểm tra máy in để biết chi tiết.",
+    "notify.print.pause.title": "Đã tạm dừng in",
+    "notify.print.pause.message": "{printer} đã tạm dừng \"{job}\" ở {progress}%."
   }
 }

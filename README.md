@@ -274,6 +274,100 @@ Mỗi phần tử trong mảng `device_schemas` định nghĩa giao diện đi�
   * `required`: Boolean (`true` hoặc `false`).
   * `default`: Giá trị mặc định ban đầu (tùy chọn).
 
+### 4. Thẻ máy in 3D (`display.card`, kind `3d_printer`)
+
+Core E-Connect không chứa mã riêng của hãng nào: thẻ máy in trên Dashboard và màn hình chi tiết là một component chung, đọc khối `display.card` trong manifest của bạn. Muốn thêm máy in của một hãng khác, bạn chỉ cần khai báo khối này và viết các hook bên dưới, không phải sửa core. Ví dụ dưới đây dùng hãng giả "Mesh Works".
+
+**Khai báo trong schema:** `display.card_type` là `"3d_printer"`, `display.capabilities` phải ghi rõ (ví dụ `["value", "value1", "value4"]`, kèm `metrics` tương ứng) và `display.card` chứa khối bên dưới (JSON, tối đa 16 KB).
+
+```json
+{
+  "card_type": "3d_printer",
+  "capabilities": ["value", "value1", "value4"],
+  "card": {
+    "version": 1,
+    "kind": "3d_printer",
+    "status": {
+      "state_keys": ["state"],
+      "phases": { "printing": ["RUN"], "paused": ["PAUSE"], "failed": ["ERR"], "finished": ["DONE"] }
+    },
+    "readings": {
+      "progress": { "state_keys": ["percent"] },
+      "job_name": { "state_keys": ["job"] },
+      "temperatures": [
+        { "id": "nozzle", "label_key": "temp.nozzle", "on_card": true, "max": 300,
+          "state_keys": ["hotend_c"], "target_keys": ["hotend_target_c"], "set_action": "set_hotend" },
+        { "id": "bed", "label_key": "temp.bed", "on_card": true, "max": 120, "state_keys": ["plate_c"] }
+      ]
+    },
+    "preview": {
+      "state_keys": { "layers": "mesh_layers" },
+      "bed_size_mm": [220, 220],
+      "error_codes": ["not_found", "timeout"]
+    },
+    "start_print": { "files_state_key": "files", "list_action": "ls", "start_action": "start" },
+    "actions": {
+      "set_hotend": { "payload": { "action": "set_hotend", "celsius": "$value" }, "requires": "control" },
+      "ls": { "payload": { "action": "ls" }, "requires": "control" },
+      "start": { "payload": { "action": "start", "file": "$file" }, "requires": "control", "when": ["idle", "finished", "failed"] },
+      "preview": { "payload": { "action": "fetch_mesh", "retry": "$retry" } },
+      "clear_preview_cache": { "payload": { "action": "drop_mesh" } }
+    }
+  }
+}
+```
+
+**Các khối của `display.card` (phiên bản 1):**
+
+| Khối | Bắt buộc | Nội dung |
+|---|---|---|
+| `version`, `kind` | Có | `version` là số nguyên (hiện là `1`), `kind` là `"3d_printer"`. Kind lạ hoặc `version` lớn hơn bản core hỗ trợ vẫn được lưu nhưng giao diện không vẽ thẻ. |
+| `status` | Có | `state_keys`: danh sách không rỗng, lấy giá trị đầu tiên khác rỗng trong state. `phases`: object với khóa thuộc `printing`, `paused`, `failed`, `finished`, mỗi khóa là danh sách chuỗi không rỗng. Giá trị trạng thái được so khớp chuỗi con, không phân biệt hoa thường; thứ tự ưu tiên `failed`, `paused`, `printing`, `finished`, còn lại là `idle`; thiết bị offline luôn là `offline`. |
+| `readings` | Không | `progress`, `remaining_minutes`, `job_name` (mỗi mục có `state_keys`); `layer` (`current_key`, `total_key`); `temperatures[]` (`id`, `label_key`, `on_card`, `max`, `state_keys`, `target_keys`, `set_action`, `visible_when_key`); `speed` (`state_key`, `levels`, `label_key_prefix`, `action`); `fans[]` (`id`, `label_key`, `state_key`, `action`, `present_when_key`). |
+| `light` | Không | `state_key`, `on_value` (không khai báo thì giá trị truthy là bật), `action`. |
+| `filament` | Không | Dải nhựa in: `state_key`, `units_key`, `trays_key`, `active_key`, `color_key`, `type_key`, `trays_per_unit`, `color_format`, `title_key`. Thiếu `active_key` thì không có khay đang dùng, thiếu `color_key` thì không có màu, thiếu `type_key` thì loại để trống. |
+| `issues` | Không | Mã lỗi thiết bị: `codes_key`, `details_key`, `code_label`, `strip_prefix`, `message_key_prefix`, `group_rules[]` (`prefixes`, `key`), `fallback_group_key`. |
+| `control` | Không | `allowed_state_key` (cờ boolean trong state), `denied_reply_marker`, `denied_bridge_ms`, `locked` (`message_key`, `help_title_key`, `help_step_keys`, `recheck_action`). |
+| `offline_reasons[]` | Không | Mỗi mục: `state_key`, `starts_with` (chuỗi, bắt buộc), `message_key`. |
+| `camera` | Không | `embedded`, `present_key`, `id_keys`, `delivery_state_key` (`"mjpeg"` hoặc `"flv"`), `snapshot_interval_ms` (`mjpeg`, `flv`: số nguyên dương, mặc định 5000 và 10000). |
+| `preview` | Không | `state_keys` (`layers`, `filament_colors`, `bbox`), `bed_size_mm` (hai số dương), `default_filament_color`, `poll_ms`, `error_codes`. |
+| `start_print` | Không | `files_state_key`, `list_action`, `start_action`, `upload` (`action`, `accept`), `options[]` (`id`, `label_key`, `default`). |
+| `actions` | Không | Các lệnh thiết bị có thể gửi, xem bên dưới. |
+
+Mọi trường tên `state_key`, `state_keys` hoặc kết thúc bằng `_key`/`_keys` trong danh sách trên là tên khóa state và phải khớp `^[A-Za-z0-9_]{1,64}$`. Các `set_action`, `action`, `recheck_action`, `list_action`, `start_action`, `upload.action` phải trỏ tới một action đã khai báo trong `actions`, nếu không manifest bị từ chối.
+
+**Action và placeholder.** Mỗi action có `payload` (object, sâu tối đa 2 cấp, giá trị là chuỗi, số, boolean hoặc null), `requires` (`null` hoặc `"control"`), `when` (danh sách pha trong `printing`, `paused`, `idle`, `finished`, `failed`; để trống là mọi pha) và `confirm_key` tùy chọn. Chuỗi bắt đầu bằng `$` trong payload chỉ được là một placeholder sau, nếu không manifest bị từ chối:
+
+- `$value`: giá trị người dùng nhập hoặc chọn (nhiệt độ, tốc độ quạt, mức tốc độ).
+- `$power`: bật/tắt đèn.
+- `$retry`: `true` khi người dùng bấm thử lại xem trước.
+- `$file`: tệp chọn trong danh sách; `$filename` và `$file_base64`: tệp tải lên (tên và nội dung base64).
+- `$<id>`: một placeholder cho mỗi `start_print.options[].id` (ví dụ `$timelapse`).
+
+Core gửi payload đã điền tới hook `execute_command` của bạn; `payload.action` là tên hành động bạn xử lý.
+
+**Dạng phản hồi mà core đọc (hook `execute_command` trả về một dict):**
+
+- **Xem trước** (`actions.preview`): `{"status": "ok", "preview": {...}}`. Trong `preview`: `layers` (danh sách lớp) khi đã sẵn sàng; `loading: true` kèm `progress` (`phase` là `connecting`, `downloading` hoặc `parsing`, cùng `downloaded_bytes`, `total_bytes`, `percent`) khi đang tải; `error` là một mã trong `preview.error_codes` khi thất bại (core có sẵn thông báo cho `not_found`, `too_large`, `timeout`, `connection`, `invalid`). Giao diện hỏi lại theo `preview.poll_ms` cho tới khi có `layers` hoặc `error`. Nếu phản hồi không có `preview`, core đọc `layers` từ chính dict (hoặc từ khóa `preview.state_keys.layers`).
+- **Danh sách tệp** (`start_print.list_action`): `{"status": "ok", "files": [{"name": "...", "path": "...", "size": 123}]}`. Giao diện hiển thị tệp lấy từ state ở khóa `start_print.files_state_key`, nên extension cũng phải đưa danh sách đó vào state mà `probe_state` trả về (giống `sd_files` của Bambu Lab).
+- **Xóa cache xem trước** (`actions.clear_preview_cache`): `{"status": "ok", "cleared_entries": 3, "freed_estimated_bytes": 1048576}`. Hai con số này được dùng cho thông báo "đã xóa". Core đồng thời xóa các khóa nặng khỏi state đã lưu của thiết bị.
+- **Từ chối điều khiển:** nếu máy in không cho điều khiển, hãy ném `ExtensionRuntimeError` (import từ `app.services.extension_runtime_api`) có thông điệp bắt đầu bằng `control.denied_reply_marker`. Core khóa các nút điều khiển ngay; sau đó chỉ cờ `control.allowed_state_key` trong state quyết định khóa hay mở.
+
+**Khóa state nặng.** Các khóa `model_layers`, `preview_layers`, `gcode_state` và khóa khai báo ở `preview.state_keys.layers` không bao giờ được lưu vào `last_state`, không được phát qua WebSocket, không vào lịch sử và log. Dữ liệu lớp chỉ đến giao diện qua phản hồi xem trước ở trên. Các lệnh trả lời một lần (action của `list_files`, `preview`, `clear_preview_cache` và `list_action`, cùng phản hồi `status: "ok"` có `preview`, `files` hoặc `cache` mà không có khóa đo lường như khóa nhiệt độ khai báo trong `readings.temperatures`) cũng không được lưu làm state.
+
+**Giao diện.** Reading có `id` là `nozzle` hoặc `bed` được gán icon đầu in và bàn in; các id khác không có icon. Khi `preview.bed_size_mm` không khai báo, khung xem trước 3D dùng bàn in 256 x 256 mm. Icon của extension lấy từ `manifest.icon`: đường dẫn ảnh trong gói (ví dụ `assets/mesh.svg`, phục vụ qua `/extensions/<extension_id>/icon`) hoặc tên Material Symbols. Mọi `*_key` hiển thị (nhãn, thông báo, bước hướng dẫn, `confirm_key`) tra trong `locales/<ngôn ngữ>.json` của extension, mục `messages`, khai báo ở `manifest.i18n`; nếu thiếu, core thử khóa `printer.*` có sẵn, rồi dùng phần cuối của khóa. Mã lỗi thiết bị tra theo `<message_key_prefix><MÃ>` (đã bỏ `strip_prefix`, viết hoa, `_` thành `-`), rồi tới khóa nhóm trong `group_rules`.
+
+**Hook camera và dọn cache** (khai báo tên hàm trong `package.hooks`, trừ `clear_cache`). Core truyền thiết bị đã serialize (dict có `device_id`, `config`, `last_state`, `schema_snapshot`, ...) làm đối số đầu tiên:
+
+| Hook | Chữ ký | Trả về |
+|---|---|---|
+| `camera_source` | `camera_source(device) -> dict \| None` | `{"mode": "url", "url": "rtsps://...", "username": ..., "password": ..., "transport": "tcp"\|"udp", "codec": ...}` để core tự giải mã RTSP, hoặc `{"mode": "native"}` để core dùng `camera_snapshot` và `camera_stream`. `None` là không có camera. Kết quả được cache 30 giây (lỗi 10 giây) cho mỗi thiết bị. |
+| `camera_snapshot` | `camera_snapshot(device, timeout: float) -> bytes \| None` | Một khung JPEG (core gọi với `timeout` 12 giây, giới hạn hook 14 giây). `None` hoặc rỗng trả về lỗi 504. Kết quả được cache 5 giây. |
+| `camera_stream` | `camera_stream(device) -> Iterator[bytes]` | Bộ sinh các đoạn MJPEG (core đóng thành `multipart/x-mixed-replace`; chunk rỗng bị bỏ qua). Đóng iterator khi người xem rời đi để giải phóng phiên. |
+| `clear_cache` | `clear_cache() -> None` | Hàm cấp module, không đối số, không cần khai báo trong `package.hooks`. Core gọi khi dọn bộ nhớ runtime extension (gỡ extension hoặc cài từ marketplace); giá trị trả về bị bỏ qua và ngoại lệ bị nuốt. Dùng để giải phóng cache nội bộ như cache xem trước. |
+
+`clear_cache()` chỉ là hook dọn dẹp của runtime. Nút xóa cache do người dùng bấm là action `clear_preview_cache`, bạn xử lý trong `execute_command`.
+
 ---
 
 ## 🛡️ Quy Chuẩn Bảo Mật & Chống Mã Độc (Anti-Malware Policy)

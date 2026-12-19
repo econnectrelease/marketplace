@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Đinh Trung Kiên. All rights reserved.
 """
-# [INPUT]: depends on driver (validate_command, execute_command, probe_state, discover_devices, detect_chamber_camera_support, clear_cache, device_updated, device_deleted), json, os, sys
-# [OUTPUT]: exports entrypoint hooks for E-Connect runtime (validate_command, execute_command, probe_state, discover_devices, detect_chamber_camera_support, clear_cache, device_updated, device_deleted)
+# [INPUT]: depends on driver (camera_source, camera_snapshot, camera_stream, validate_command, execute_command, probe_state, discover_devices, detect_chamber_camera_support, clear_cache, device_updated, device_deleted), json, os, sys
+# [OUTPUT]: exports entrypoint hooks for E-Connect runtime (camera_source, camera_snapshot, camera_stream, validate_command, execute_command, probe_state, discover_devices, detect_chamber_camera_support, clear_cache, device_updated, device_deleted)
 # [POS]: Extension entrypoint module for econnect_extensions/bambulab_printers
 # [PROTOCOL]: Update this header on change, then check GEMINI.md
 """
@@ -11,9 +11,12 @@ from __future__ import annotations
 import json
 import os
 import sys
-from typing import Any
+from typing import Any, Iterator
 
 from driver import (
+    camera_snapshot as driver_camera_snapshot,
+    camera_source as driver_camera_source,
+    camera_stream as driver_camera_stream,
     clear_cache as driver_clear_cache,
     device_deleted as driver_device_deleted,
     device_updated as driver_device_updated,
@@ -72,6 +75,21 @@ def device_updated(device: dict[str, Any], previous_device: dict[str, Any] | Non
 def device_deleted(device: dict[str, Any]) -> dict[str, Any]:
     """Lifecycle hook triggered when a Bambu Lab device is removed."""
     return driver_device_deleted(device)
+
+
+def camera_source(device: dict[str, Any]) -> dict[str, Any] | None:
+    """Camera hook: RTSPS url (credentials separate) for X1, native mode for A1/P1, None without an IP."""
+    return driver_camera_source(device)
+
+
+def camera_snapshot(device: dict[str, Any], timeout: float) -> bytes | None:
+    """Camera hook: one JPEG frame for native-mode printers."""
+    return driver_camera_snapshot(device, timeout)
+
+
+def camera_stream(device: dict[str, Any]) -> Iterator[bytes]:
+    """Camera hook: MJPEG chunk iterator for native-mode printers."""
+    return driver_camera_stream(device)
 
 
 def detect_chamber_camera_support(serial_number: str, model: str | None = None) -> dict[str, Any]:

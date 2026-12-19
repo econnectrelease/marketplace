@@ -24,11 +24,18 @@ Tích hợp toàn diện các dòng máy in 3D của **Bambu Lab** (A1, A1 Mini,
 
 ---
 
+- **Giao diện khai báo (v1.1.0)**: manifest khai báo `card_type: "3d_printer"` và khối `display.card` (trạng thái, nhiệt độ, quạt, tốc độ, AMS, HMS, quyền điều khiển, camera, xem trước 3D, bắt đầu in). Lõi E-Connect dựng thẻ máy in chỉ từ khối này; chuỗi riêng hãng (hướng dẫn bật Developer Mode, tên mức tốc độ, "AMS") nằm trong `locales/*.json`.
+
+---
+
 ## 2. Cấu Trúc Gói Tiện Ích
 
 ```text
 econnect_extensions/bambulab_printers/
-├── manifest.json              # Khai báo metadata v2.0, device schemas, capabilities
+├── manifest.json              # Khai báo metadata v2.0 (v1.1.0), device schemas, capabilities, display.card (khối thẻ máy in 3D)
+├── locales/
+│   ├── en.json                # Chuỗi riêng Bambu (howTo, tốc độ, AMS, HMS, thông báo)
+│   └── vi.json                # Bản tiếng Việt tương ứng
 ├── assets/
 │   └── bambulab.svg           # Logo vector nhận diện chính thức Bambu Lab
 ├── __init__.py                # Khởi tạo package
@@ -36,7 +43,7 @@ econnect_extensions/bambulab_printers/
 ├── bambu_ftps.py              # ImplicitFTP_TLS, Zero-Disk Cache 3MF stream
 ├── bambu_camera.py            # Camera adapter (Port 6000 TLS & Port 322 RTSPS)
 ├── driver.py                  # Bộ điều khiển phần cứng trung tâm
-├── main.py                    # Điểm vào (entrypoint) cung cấp 4 hooks E-Connect
+├── main.py                    # Điểm vào (entrypoint) cung cấp các hooks E-Connect (bao gồm camera_source / camera_snapshot / camera_stream)
 ├── GEMINI.md                  # Bản đồ module GEB Fractal L2
 └── README.md                  # Hướng dẫn kỹ thuật
 ```

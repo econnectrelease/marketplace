@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Đinh Trung Kiên. All rights reserved.
 """
 # [INPUT]: depends on bambu_mqtt, bambu_ftps, bambu_camera, base64, binascii, gc, os, socket, io, threading, time, urllib.parse, logging, typing (and optional zeroconf)
-# [OUTPUT]: exports BambuDriver, resolve_bambu_status_color, resolve_printer_identity, get_or_create_mqtt_client, get_or_create_camera_adapter, validate_command, execute_command, probe_state, discover_devices, detect_chamber_camera_support, clear_cache, device_updated, device_deleted, ExtensionRuntimeError
+# [OUTPUT]: exports BambuDriver, camera_capability_keys, camera_source, camera_snapshot, camera_stream, resolve_bambu_status_color, resolve_printer_identity, get_or_create_mqtt_client, get_or_create_camera_adapter, validate_command, execute_command, probe_state, discover_devices, detect_chamber_camera_support, clear_cache, device_updated, device_deleted, ExtensionRuntimeError
 # [POS]: Main hardware orchestration driver for Bambu Lab 3D printers and chamber cameras with cache cleanup, print speed control, zeroconf discovery, and lifecycle hooks;
 #        writes are gated by control_allowed except the chamber light (works without Developer Mode);
 #        get_print_preview accepts non_blocking/retry so the Model tab can poll download progress
@@ -19,7 +19,7 @@ import os
 import socket
 import threading
 import time
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Iterator
 from urllib.parse import urlsplit
 
 try:
@@ -712,6 +712,64 @@ def get_or_create_mqtt_client(
     return client
 
 
+def camera_capability_keys(model: str | None) -> dict[str, Any]:
+    """Capability and delivery keys every state payload carries so core stays vendor-neutral.
+
+    A1/A1_mini: no chamber, no aux fan, no chamber fan. P1P: aux fan only. P1S/X1: chamber,
+    chamber fan and aux fan. X1 family delivers FLV (RTSPS), everything else MJPEG.
+    """
+    caps = get_bambu_model_capabilities(model)
+    return {
+        "has_camera": True,
+        "has_chamber": caps["has_chamber"],
+        "has_chamber_fan": caps["has_chamber_fan"],
+        "has_aux_fan": caps["has_aux_fan"],
+        "camera_delivery": "flv" if "X1" in str(model or "").upper() else "mjpeg",
+    }
+
+
+def _camera_adapter_args(device: dict[str, Any]) -> dict[str, str]:
+    """Resolve ip/access_code/serial/model for a device the way the old core camera logic did."""
+    cfg = _build_effective_config(device)
+    last_state = device.get("last_state") if isinstance(device.get("last_state"), dict) else {}
+    serial = str(cfg.get("serial_number") or last_state.get("serial_number") or "").strip()
+    model = str(cfg.get("model") or last_state.get("model") or "").strip().upper()
+    if not model:
+        model = detect_bambu_model(serial).upper()
+    return {
+        "ip": str(cfg.get("ip_address") or "").strip(),
+        "access_code": str(cfg.get("access_code") or "").strip(),
+        "serial_number": serial,
+        "model": model,
+    }
+
+
+def camera_source(device: dict[str, Any]) -> dict[str, Any] | None:
+    """Describe how core reaches the chamber camera: RTSPS url for X1, native hook streaming otherwise."""
+    args = _camera_adapter_args(device)
+    if not args["ip"]:
+        return None
+    if "X1" in args["model"]:
+        return {
+            "mode": "url",
+            "url": f"rtsps://{args['ip']}:322/streaming/live/1",
+            "username": "bblp",
+            "password": args["access_code"],
+            "transport": "tcp",
+        }
+    return {"mode": "native"}
+
+
+def camera_snapshot(device: dict[str, Any], timeout: float) -> bytes | None:
+    """Fetch a single JPEG frame (A1/P1 shared session)."""
+    return BambuCameraAdapter(**_camera_adapter_args(device)).fetch_single_frame_a1_p1(timeout)
+
+
+def camera_stream(device: dict[str, Any]) -> Iterator[bytes]:
+    """Yield MJPEG chunks (A1/P1 shared session); closing the iterator releases the viewer."""
+    return BambuCameraAdapter(**_camera_adapter_args(device)).generate_mjpeg_stream()
+
+
 def get_or_create_camera_adapter(config: dict[str, Any]) -> BambuCameraAdapter:
     """Retrieve or create the camera feed adapter for a printer."""
     ip = str(config.get("ip_address", "")).strip()
@@ -1240,7 +1298,7 @@ class BambuDriver:
                     "snapshot_length": len(snapshot_bytes),
                     "stream_url": camera.get_stream_url(),
                     "power": True,
-                    "has_camera": True,
+                    **camera_capability_keys(camera.model),
                     "chamber_camera_supported": True,
                     "status_color": resolve_bambu_status_color("IDLE", is_online=True),
                 },
@@ -1255,7 +1313,7 @@ class BambuDriver:
                     "stream_url": camera.get_stream_url(),
                     "video_stream": camera.get_stream_url(),
                     "power": True,
-                    "has_camera": True,
+                    **camera_capability_keys(camera.model),
                     "chamber_camera_supported": True,
                     "status_color": resolve_bambu_status_color("IDLE", is_online=True),
                 },
@@ -1520,11 +1578,16 @@ class BambuDriver:
                     "stream_url": camera.get_stream_url(),
                     "power": True,
                     "model": camera.model,
+                    **camera_capability_keys(camera.model),
                     "status_color": resolve_bambu_status_color("IDLE", is_online=True),
                 },
             }
 
         client = get_or_create_mqtt_client(effective_config)
+        if not _is_mock_object(client):
+            # Notifications name the printer the way the user named it in E-Connect and link to its page.
+            client.display_name = str(device.get("name") or "").strip() or None
+            client.device_id = str(device.get("device_id") or "").strip() or None
         auth_err = getattr(client, "auth_error", None)
         if isinstance(auth_err, str) and auth_err.strip():
             raise ExtensionRuntimeError(
@@ -1588,6 +1651,7 @@ class BambuDriver:
             "cooling_fan_speed": cached.get("cooling_fan_speed", 0),
             "aux_fan_speed": cached.get("aux_fan_speed", 0) if has_aux_fan else 0,
             "chamber_fan_speed": cached.get("chamber_fan_speed", 0) if has_chamber_fan else 0,
+            **camera_capability_keys(model),
             "has_chamber": has_chamber,
             "has_chamber_fan": has_chamber_fan,
             "has_aux_fan": has_aux_fan,
@@ -1595,7 +1659,6 @@ class BambuDriver:
             "chamber_light": cached.get("chamber_light", "off"),
             "power": cached.get("chamber_light") == "on",
             "model": model,
-            "has_camera": True,
             "chamber_camera_supported": True,
             "video_stream": stream_url,
             "stream_url": stream_url,

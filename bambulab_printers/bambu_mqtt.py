@@ -2,7 +2,7 @@
 """
 # [INPUT]: depends on ipaddress, socket, ssl, json, os, time, threading, uuid, logging, typing (and optional cryptography, paho.mqtt.client)
 # [OUTPUT]: exports BambuMQTTClient, NotificationService, CONTROL_DENIED_TTL_S, PROBE_* constants, BAMBU_DEV_MODE_REQUIRED_MESSAGE, BAMBU_MQTT_REFUSED_PREFIX, UNGATED_MQTT_COMMANDS, BAMBU_STAGE_MAP, PRINT_SPEED_MAP, PRINT_SPEED_NAME_TO_LEVEL, HMS_CODE_DESCRIPTIONS, decode_hms_message, detect_bambu_model, detect_chamber_camera_support, get_bambu_model_capabilities, resolve_serial_from_tls, is_valid_bambu_serial, format_hms_code
-# [POS]: MQTT telemetry, exponential connect backoff with log rate-limiting, TLS serial resolution, and command transport client for Bambu Lab 3D printers;
+# [POS]: MQTT telemetry, readable translatable print-job notifications (finish/fail/pause, named after the E-Connect device), exponential connect backoff with log rate-limiting, TLS serial resolution, and command transport client for Bambu Lab 3D printers;
 #        automatic permission probe (no-op "M140 S<bed target>") while control_allowed is unknown
 # [PROTOCOL]: Update this header on change, then check GEMINI.md
 """
@@ -151,6 +151,29 @@ HMS_CODE_DESCRIPTIONS: dict[str, str] = {
 }
 
 
+EXTENSION_ID = "bambulab_printers"
+
+# gcode_state -> (English title, English message, level); translations live in locales/*.json under the same keys.
+PRINT_JOB_NOTIFICATIONS: dict[str, tuple[str, str, str]] = {
+    "FINISH": ("Print finished", "{printer} finished printing \"{job}\".", "info"),
+    "FAILED": (
+        "Print failed",
+        "{printer} stopped printing \"{job}\" at {progress}% because of an error. Check the printer for details.",
+        "warning",
+    ),
+    "PAUSE": ("Print paused", "{printer} paused \"{job}\" at {progress}%.", "info"),
+}
+
+
+def _job_display_name(subtask_name: Any) -> str:
+    name = str(subtask_name or "").strip()
+    for suffix in (".gcode.3mf", ".3mf", ".gcode"):
+        if name.lower().endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    return name or "print job"
+
+
 class NotificationService:
     """Central event notification service for Bambu Lab state transitions and alerts.
 
@@ -174,6 +197,8 @@ class NotificationService:
         message: str,
         level: str = "info",
         metadata: dict[str, Any] | None = None,
+        device_id: str | None = None,
+        i18n: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Dispatch a notification event to E-Connect and logged history."""
         event = {
@@ -199,12 +224,18 @@ class NotificationService:
         # Bridge to central E-Connect NotificationService if available in host environment
         try:
             from app.services.notification_service import NotificationService as CentralNotificationService
+            details = dict(metadata or {})
+            if i18n:
+                # The webapp shows the notification in the user's language from these keys (locales/*.json "messages").
+                details["i18n"] = {"extension_id": EXTENSION_ID, **i18n}
             CentralNotificationService.notify(
                 title=title,
                 message=message,
                 severity=level,
                 category="health" if level in ("warning", "error", "critical") else "lifecycle",
-                details=metadata,
+                device_id=device_id or None,
+                action_url=f"/devices/{device_id}" if device_id else None,
+                details=details,
             )
         except Exception:
             pass
@@ -710,7 +741,11 @@ class BambuMQTTClient:
             "firmware_modules": [],
             "ota_version": None,
         }
-        self._previous_gcode_state: str = "IDLE"
+        # None until the first status frame: the state found on (re)connect is not a transition worth a notification.
+        self._previous_gcode_state: str | None = None
+        # Set by the driver from the E-Connect device so notifications name the printer the way the user does.
+        self.display_name: str | None = None
+        self.device_id: str | None = None
         self._last_error: str | None = None
         self._last_error_source: str | None = None
         self._auth_error: str | None = None
@@ -1604,12 +1639,20 @@ class BambuMQTTClient:
 
             # State transition alert trigger
             if current_state != self._previous_gcode_state:
-                if current_state in {"FINISH", "FAILED", "PAUSE"}:
-                    level = "warning" if current_state == "FAILED" else "info"
+                if self._previous_gcode_state is not None and current_state in PRINT_JOB_NOTIFICATIONS:
+                    title_text, message_text, level = PRINT_JOB_NOTIFICATIONS[current_state]
+                    params = {
+                        "printer": (self.display_name or "").strip() or f"Bambu Lab {self.model}",
+                        "job": _job_display_name(subtask_name),
+                        "progress": int(progress) if isinstance(progress, (int, float)) else 0,
+                    }
+                    key = f"notify.print.{current_state.lower()}"
                     NotificationService.notify(
-                        title=f"Bambu Lab {self.model} ({self.serial_number[-6:]})",
-                        message=f"Tác vụ in '{subtask_name}' đã chuyển sang trạng thái: {current_state}",
+                        title=title_text,
+                        message=message_text.format(**params),
                         level=level,
+                        device_id=self.device_id,
+                        i18n={"title_key": f"{key}.title", "message_key": f"{key}.message", "params": params},
                         metadata={
                             "serial_number": self.serial_number,
                             "model": self.model,

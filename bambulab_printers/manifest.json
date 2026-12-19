@@ -2,7 +2,7 @@
   "manifest_version": "2.0",
   "extension_id": "bambulab_printers",
   "name": "Bambu Lab 3D Printers",
-  "version": "1.0.8",
+  "version": "1.1.0",
   "author": "Experience Team",
   "contributor": "ryzen30xx",
   "icon": "assets/bambulab.svg",
@@ -24,7 +24,10 @@
       "probe_state": "probe_state",
       "discover_devices": "discover_devices",
       "device_updated": "device_updated",
-      "device_deleted": "device_deleted"
+      "device_deleted": "device_deleted",
+      "camera_source": "camera_source",
+      "camera_snapshot": "camera_snapshot",
+      "camera_stream": "camera_stream"
     }
   },
   "device_schemas": [
@@ -35,7 +38,7 @@
       "default_name": "Bambu Lab 3D Printer",
       "description": "Monitor print progress, nozzle and bed temperature, pause, resume or cancel prints and watch the chamber camera live.",
       "display": {
-        "card_type": "sensor",
+        "card_type": "3d_printer",
         "capabilities": [
           "value",
           "value1",
@@ -85,7 +88,422 @@
             "unit": "°C",
             "type": "number"
           }
-        ]
+        ],
+        "card": {
+          "version": 1,
+          "kind": "3d_printer",
+          "status": {
+            "state_keys": [
+              "value",
+              "print_status",
+              "status"
+            ],
+            "phases": {
+              "paused": [
+                "PAUSE"
+              ],
+              "printing": [
+                "PRINT",
+                "RUN"
+              ],
+              "failed": [
+                "FAIL",
+                "ERROR",
+                "CRASH"
+              ],
+              "finished": [
+                "FINISH",
+                "COMPLET"
+              ]
+            }
+          },
+          "readings": {
+            "progress": {
+              "state_keys": [
+                "value1",
+                "print_percentage",
+                "progress"
+              ]
+            },
+            "remaining_minutes": {
+              "state_keys": [
+                "value2",
+                "remaining_time"
+              ]
+            },
+            "job_name": {
+              "state_keys": [
+                "value3",
+                "subtask_name",
+                "gcode_file",
+                "filename"
+              ]
+            },
+            "layer": {
+              "current_key": "layer_num",
+              "total_key": "total_layer_num"
+            },
+            "temperatures": [
+              {
+                "id": "nozzle",
+                "label_key": "printer.temp.nozzle",
+                "on_card": true,
+                "max": 300,
+                "state_keys": [
+                  "value4",
+                  "nozzle_temp",
+                  "nozzle_temper"
+                ],
+                "target_keys": [
+                  "target_nozzle_temp",
+                  "nozzle_target_temper"
+                ],
+                "set_action": "set_nozzle_temp"
+              },
+              {
+                "id": "bed",
+                "label_key": "printer.temp.bed",
+                "on_card": true,
+                "max": 120,
+                "state_keys": [
+                  "value5",
+                  "bed_temp",
+                  "bed_temper"
+                ],
+                "target_keys": [
+                  "target_bed_temp",
+                  "bed_target_temper"
+                ],
+                "set_action": "set_bed_temp"
+              },
+              {
+                "id": "chamber",
+                "label_key": "printer.temp.chamber",
+                "state_keys": [
+                  "chamber_temp",
+                  "chamber_temper"
+                ],
+                "visible_when_key": "has_chamber"
+              }
+            ],
+            "speed": {
+              "state_key": "spd_lvl",
+              "levels": [
+                1,
+                2,
+                3,
+                4
+              ],
+              "label_key_prefix": "printer.speed.",
+              "action": "set_speed"
+            },
+            "fans": [
+              {
+                "id": "cooling",
+                "label_key": "printer.fan.cooling",
+                "state_key": "cooling_fan_speed",
+                "action": "set_fan_cooling"
+              },
+              {
+                "id": "aux",
+                "label_key": "printer.fan.aux",
+                "state_key": "aux_fan_speed",
+                "action": "set_fan_aux",
+                "present_when_key": "has_aux_fan"
+              },
+              {
+                "id": "chamber",
+                "label_key": "printer.fan.chamber",
+                "state_key": "chamber_fan_speed",
+                "action": "set_fan_chamber",
+                "present_when_key": "has_chamber_fan"
+              }
+            ]
+          },
+          "light": {
+            "state_key": "chamber_light",
+            "on_value": "on",
+            "action": "light"
+          },
+          "filament": {
+            "title_key": "filament.title",
+            "state_key": "ams",
+            "units_key": "units",
+            "trays_key": "trays",
+            "active_key": "tray_now",
+            "color_key": "tray_color",
+            "type_key": "tray_type",
+            "trays_per_unit": 4,
+            "color_format": "rrggbbaa"
+          },
+          "issues": {
+            "codes_key": "hms_errors",
+            "details_key": "hms_details",
+            "code_label": "HMS",
+            "strip_prefix": "HMS_",
+            "message_key_prefix": "hms.",
+            "group_rules": [
+              {
+                "prefixes": [
+                  "0700-",
+                  "07FF-",
+                  "1200-",
+                  "12FF-"
+                ],
+                "key": "hms.group.ams"
+              },
+              {
+                "prefixes": [
+                  "0300-0100-"
+                ],
+                "key": "hms.group.heatbed"
+              },
+              {
+                "prefixes": [
+                  "0300-0200-"
+                ],
+                "key": "hms.group.nozzle"
+              },
+              {
+                "prefixes": [
+                  "0300-0300-"
+                ],
+                "key": "hms.group.fan"
+              },
+              {
+                "prefixes": [
+                  "0300-"
+                ],
+                "key": "hms.group.hardware"
+              },
+              {
+                "prefixes": [
+                  "0500-"
+                ],
+                "key": "hms.group.system"
+              },
+              {
+                "prefixes": [
+                  "0C00-"
+                ],
+                "key": "hms.group.lidar"
+              }
+            ],
+            "fallback_group_key": "hms.group.unknown"
+          },
+          "control": {
+            "allowed_state_key": "control_allowed",
+            "denied_reply_marker": "BAMBU_CONTROL_DENIED",
+            "denied_bridge_ms": 30000,
+            "locked": {
+              "message_key": "printer.locked",
+              "help_title_key": "printer.howToEnable",
+              "help_step_keys": [
+                "howTo.step1",
+                "howTo.step2",
+                "howTo.step3",
+                "howTo.step4",
+                "howTo.step5"
+              ],
+              "recheck_action": "recheck_control"
+            }
+          },
+          "offline_reasons": [
+            {
+              "state_key": "last_error",
+              "starts_with": "BAMBU_MQTT_REFUSED:",
+              "message_key": "printer.connectionRefused"
+            }
+          ],
+          "actions": {
+            "pause": {
+              "payload": {
+                "action": "pause"
+              },
+              "requires": "control",
+              "when": [
+                "printing"
+              ]
+            },
+            "resume": {
+              "payload": {
+                "action": "resume"
+              },
+              "requires": "control",
+              "when": [
+                "paused"
+              ]
+            },
+            "stop": {
+              "payload": {
+                "action": "stop"
+              },
+              "requires": "control",
+              "when": [
+                "printing",
+                "paused"
+              ],
+              "confirm_key": "printer.confirmCancel"
+            },
+            "light": {
+              "payload": {
+                "action": "chamber_light",
+                "power": "$power"
+              }
+            },
+            "set_nozzle_temp": {
+              "payload": {
+                "action": "set_nozzle_temp",
+                "temperature": "$value"
+              },
+              "requires": "control"
+            },
+            "set_bed_temp": {
+              "payload": {
+                "action": "set_bed_temp",
+                "temperature": "$value"
+              },
+              "requires": "control"
+            },
+            "set_fan_cooling": {
+              "payload": {
+                "action": "set_cooling_fan",
+                "speed": "$value"
+              },
+              "requires": "control"
+            },
+            "set_fan_aux": {
+              "payload": {
+                "action": "set_aux_fan",
+                "speed": "$value"
+              },
+              "requires": "control"
+            },
+            "set_fan_chamber": {
+              "payload": {
+                "action": "set_chamber_fan",
+                "speed": "$value"
+              },
+              "requires": "control"
+            },
+            "set_speed": {
+              "payload": {
+                "action": "set_print_speed",
+                "speed_level": "$value"
+              },
+              "requires": "control"
+            },
+            "list_files": {
+              "payload": {
+                "action": "list_files"
+              },
+              "requires": "control"
+            },
+            "start_print": {
+              "payload": {
+                "action": "start_print",
+                "filename": "$file",
+                "bed_leveling": "$bed_leveling",
+                "timelapse": "$timelapse"
+              },
+              "requires": "control",
+              "when": [
+                "idle",
+                "finished",
+                "failed"
+              ]
+            },
+            "upload_and_print": {
+              "payload": {
+                "action": "upload_and_print",
+                "filename": "$filename",
+                "file_data": "$file_base64",
+                "bed_leveling": "$bed_leveling",
+                "timelapse": "$timelapse"
+              },
+              "requires": "control",
+              "when": [
+                "idle",
+                "finished",
+                "failed"
+              ]
+            },
+            "recheck_control": {
+              "payload": {
+                "action": "recheck_control"
+              }
+            },
+            "preview": {
+              "payload": {
+                "action": "get_print_preview",
+                "non_blocking": true,
+                "retry": "$retry"
+              }
+            },
+            "clear_preview_cache": {
+              "payload": {
+                "action": "clear_3mf_cache"
+              }
+            }
+          },
+          "camera": {
+            "embedded": true,
+            "present_key": "has_camera",
+            "id_keys": [
+              "camera_device_id"
+            ],
+            "delivery_state_key": "camera_delivery",
+            "snapshot_interval_ms": {
+              "mjpeg": 5000,
+              "flv": 10000
+            }
+          },
+          "preview": {
+            "state_keys": {
+              "layers": "model_layers",
+              "filament_colors": "model_filament_colors",
+              "bbox": "model_bbox"
+            },
+            "bed_size_mm": [
+              256,
+              256
+            ],
+            "default_filament_color": "#A4AAAC",
+            "poll_ms": 700,
+            "error_codes": [
+              "not_found",
+              "too_large",
+              "timeout",
+              "connection",
+              "invalid"
+            ]
+          },
+          "start_print": {
+            "files_state_key": "sd_files",
+            "list_action": "list_files",
+            "start_action": "start_print",
+            "upload": {
+              "action": "upload_and_print",
+              "accept": [
+                ".3mf",
+                ".gcode",
+                ".gcode.3mf"
+              ]
+            },
+            "options": [
+              {
+                "id": "timelapse",
+                "label_key": "printer.timelapse",
+                "default": true
+              },
+              {
+                "id": "bed_leveling",
+                "label_key": "printer.bedLeveling",
+                "default": true
+              }
+            ]
+          }
+        }
       },
       "config_schema": {
         "fields": [

@@ -17,6 +17,17 @@
     "device_schemas.bambu_printer.fields.access_code.description": "The LAN Access Code shown on the printer's Network screen (needed for LAN MQTTS, FTPS and camera)."
   },
   "messages": {
+    "howTo.step1": "Open Settings on the printer screen",
+    "howTo.step2": "Select WLAN / Network or LAN Only Mode",
+    "howTo.step3": "Turn ON Developer Mode and confirm the security notice",
+    "howTo.step4": "Power cycle the printer (switch off, wait 5 s, switch on)",
+    "howTo.step5": "After enabling it, press Check again",
+    "printer.connectionRefused": "Printer refused the control connection — try restarting the printer or check LAN Only",
+    "printer.speed.1": "Silent",
+    "printer.speed.2": "Standard",
+    "printer.speed.3": "Sport",
+    "printer.speed.4": "Ludicrous",
+    "filament.title": "AMS",
     "hms.0500-0500-0001-0007": "MQTT command verification failed: Developer Mode or LAN Only Mode is required on the printer.",
     "hms.0500-0500-0001-0001": "Access Control System (ACS) denied remote command execution.",
     "hms.0500-0500-0001-0031": "Studio/Suite is not compatible with this device (firmware flags a LAN client it does not recognise; usually transient and harmless). Update Bambu Studio/Suite if it is open.",
@@ -53,6 +64,12 @@
     "hms.group.hardware": "Motion, thermal, or printer hardware alert.",
     "hms.group.system": "System, storage, or command verification alert.",
     "hms.group.lidar": "Micro-lidar, camera, or calibration alert.",
-    "hms.group.unknown": "Unknown HMS alert."
+    "hms.group.unknown": "Unknown HMS alert.",
+    "notify.print.finish.title": "Print finished",
+    "notify.print.finish.message": "{printer} finished printing \"{job}\".",
+    "notify.print.failed.title": "Print failed",
+    "notify.print.failed.message": "{printer} stopped printing \"{job}\" at {progress}% because of an error. Check the printer for details.",
+    "notify.print.pause.title": "Print paused",
+    "notify.print.pause.message": "{printer} paused \"{job}\" at {progress}%."
   }
 }
